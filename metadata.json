@@ -1,0 +1,6 @@
+{
+  "name": "تلفاز العالم — البث التلفزيوني المجاني",
+  "description": "دليل ومشغل القنوات التلفزيونية المجانية من جميع دول العالم مصنفة حسب الدولة والتخصص مع بث مباشر.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
