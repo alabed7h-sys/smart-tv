@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  Film,
   Heart,
   Loader2,
   Maximize,
@@ -17,33 +18,53 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { getCategoryNameAr } from '../data/translations';
-import type { TvChannel } from '../types/tv';
+import type { FreeMovie, MovieStreamInfo, TvChannel } from '../types/tv';
 import { ChannelLogo } from './ChannelLogo';
+
+export interface ActiveMoviePlayback {
+  movie: FreeMovie;
+  stream: MovieStreamInfo;
+}
 
 interface TvPlayerStageProps {
   channel: TvChannel | null;
+  activeMovie: ActiveMoviePlayback | null;
   isFavorite: boolean;
   onToggleFavorite: (channelId: string) => void;
   onNextChannel: () => void;
   onPrevChannel: () => void;
   onRandomChannel: () => void;
+  onStreamFailed?: (channel: TvChannel, streamId: string) => void;
 }
 
 type PlaybackState = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
 const STANDBY_IMAGE = '/src/assets/images/broadcast_standby_stage_1796499004806.jpg';
 
+function formatTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
 export function TvPlayerStage({
   channel,
+  activeMovie,
   isFavorite,
   onToggleFavorite,
   onNextChannel,
   onPrevChannel,
   onRandomChannel,
+  onStreamFailed,
 }: TvPlayerStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const failedStreamKeysRef = useRef<Set<string>>(new Set());
 
   const [streamIndex, setStreamIndex] = useState(0);
   const [useProxy, setUseProxy] = useState(false);
@@ -52,6 +73,10 @@ export function TvPlayerStage({
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(0.85);
   const [retrySeed, setRetrySeed] = useState(0);
+
+  // Movie seek timeline state
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
 
   // Reset stream index & proxy mode when channel changes
   useEffect(() => {
@@ -66,11 +91,19 @@ export function TvPlayerStage({
     }
   }, [channel?.id]);
 
+  // Reset timeline when movie changes
+  useEffect(() => {
+    setCurrentTime(0);
+    setDuration(activeMovie?.stream.durationSeconds || 0);
+  }, [activeMovie?.movie.id]);
+
   const activeStream = channel ? channel.streams[streamIndex] || channel.streams[0] : null;
+  const isMovieMode = Boolean(activeMovie);
+  const hasMedia = Boolean(activeMovie || (channel && activeStream));
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !channel || !activeStream) {
+    if (!video || !hasMedia) {
       setPlaybackState('idle');
       return;
     }
@@ -88,12 +121,6 @@ export function TvPlayerStage({
     setPlaybackState('loading');
     setErrorMessage(null);
 
-    const streamUrl = useProxy
-      ? activeStream.proxyUrl || `/api/stream-proxy?streamId=${encodeURIComponent(activeStream.id)}`
-      : activeStream.url;
-
-    const isLikelyDirectMedia = /\.(mp4|webm|ogg)(\?.*)?$/i.test(activeStream.url);
-
     const handlePlaying = () => {
       if (!cancelled) {
         setPlaybackState('playing');
@@ -106,18 +133,85 @@ export function TvPlayerStage({
     const handlePause = () => {
       if (!cancelled && !video.ended) setPlaybackState('paused');
     };
+    const handleTimeUpdate = () => {
+      if (!cancelled) {
+        setCurrentTime(video.currentTime);
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          setDuration(video.duration);
+        }
+      }
+    };
 
     video.addEventListener('playing', handlePlaying);
     video.addEventListener('waiting', handleWaiting);
     video.addEventListener('pause', handlePause);
+    video.addEventListener('timeupdate', handleTimeUpdate);
+
+    // On-Demand Movie MP4 Playback
+    if (activeMovie) {
+      video.src = activeMovie.stream.streamUrl;
+      video.volume = volume;
+      video.muted = isMuted;
+      const onMovieError = () => {
+        if (!cancelled) {
+          setPlaybackState('error');
+          setErrorMessage('تعذر تحميل ملف الفيلم من المصدر.');
+        }
+      };
+      video.addEventListener('error', onMovieError, { once: true });
+      video.play().catch(() => {
+        if (!cancelled) {
+          video.muted = true;
+          setIsMuted(true);
+          video.play().catch(() => {
+            if (!cancelled) setPlaybackState('paused');
+          });
+        }
+      });
+
+      return () => {
+        cancelled = true;
+        video.removeEventListener('playing', handlePlaying);
+        video.removeEventListener('waiting', handleWaiting);
+        video.removeEventListener('pause', handlePause);
+        video.removeEventListener('timeupdate', handleTimeUpdate);
+        video.removeAttribute('src');
+        video.load();
+      };
+    }
+
+    // Live TV Stream Playback
+    if (!channel || !activeStream) return;
+
+    const streamUrl = useProxy
+      ? `/api/stream-proxy?streamId=${encodeURIComponent(activeStream.id)}`
+      : activeStream.url;
+
+    const isLikelyDirectMedia = /\.(mp4|webm|ogg)(\?.*)?$/i.test(activeStream.url);
 
     const triggerProxyOrError = (reason: string) => {
       if (cancelled) return;
       if (!useProxy) {
-        // Automatic single fallback through SSRF-safe server proxy for CORS/HTTP streams
         setUseProxy(true);
         return;
       }
+
+      const failKey = `${channel.id}:${activeStream.id}`;
+      if (!failedStreamKeysRef.current.has(failKey)) {
+        failedStreamKeysRef.current.add(failKey);
+        onStreamFailed?.(channel, activeStream.id);
+      }
+
+      const nextWorkingIndex = channel.streams.findIndex(
+        (s, idx) => idx !== streamIndex && !failedStreamKeysRef.current.has(`${channel.id}:${s.id}`),
+      );
+      if (nextWorkingIndex !== -1) {
+        const nextStream = channel.streams[nextWorkingIndex];
+        setStreamIndex(nextWorkingIndex);
+        setUseProxy(window.location.protocol === 'https:' && !nextStream.isHttps);
+        return;
+      }
+
       setPlaybackState('error');
       setErrorMessage(reason);
     };
@@ -141,7 +235,6 @@ export function TvPlayerStage({
         video.muted = isMuted;
         video.play().catch(() => {
           if (!cancelled) {
-            // Autoplay blocked with sound: retry muted cleanly
             video.muted = true;
             setIsMuted(true);
             video.play().catch(() => {
@@ -181,11 +274,12 @@ export function TvPlayerStage({
       video.removeEventListener('playing', handlePlaying);
       video.removeEventListener('waiting', handleWaiting);
       video.removeEventListener('pause', handlePause);
+      video.removeEventListener('timeupdate', handleTimeUpdate);
       cleanupHls();
       video.removeAttribute('src');
       video.load();
     };
-  }, [channel?.id, activeStream?.id, useProxy, retrySeed]);
+  }, [channel?.id, activeStream?.id, activeMovie?.movie.id, activeMovie?.stream.streamUrl, useProxy, retrySeed]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -215,6 +309,13 @@ export function TvPlayerStage({
         setIsMuted(false);
       }
     }
+  };
+
+  const handleSeek = (nextTime: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.currentTime = nextTime;
+    setCurrentTime(nextTime);
   };
 
   const toggleFullscreen = () => {
@@ -247,7 +348,7 @@ export function TvPlayerStage({
 
   return (
     <section
-      aria-label="مشغل البث المباشر"
+      aria-label="مشغل البث المباشر والأفلام"
       className="bg-[#11151C] border border-white/[0.08] rounded-xl overflow-hidden"
     >
       {/* 16:9 Broadcast Stage */}
@@ -255,7 +356,7 @@ export function TvPlayerStage({
         ref={containerRef}
         className="relative aspect-video w-full bg-[#06080B] overflow-hidden"
       >
-        {!channel ? (
+        {!hasMedia ? (
           <div className="relative h-full w-full">
             <img
               src={STANDBY_IMAGE}
@@ -266,13 +367,13 @@ export function TvPlayerStage({
             <div className="absolute inset-0 flex flex-col justify-end p-6 sm:p-8 lg:p-10">
               <div className="max-w-xl space-y-3">
                 <p className="text-xs font-medium text-amber-400">
-                  دليل القنوات المجانية المفتوحة حول العالم
+                  دليل القنوات والأفلام المجانية حول العالم
                 </p>
                 <h1 className="font-display text-2xl sm:text-3xl font-bold text-white leading-snug text-balance">
-                  اختر أي قناة من الدليل لبدء المشاهدة المباشرة
+                  اختر أي قناة أو فيلم مجاني لبدء المشاهدة المباشرة
                 </h1>
                 <p className="text-sm text-slate-300 leading-relaxed">
-                  تصفح آلاف القنوات المجانية مصنفة حسب الدولة والتصنيف الموضوعي مع دعم البث عالي الدقة وتعدد المصادر.
+                  تصفح آلاف القنوات المجانية مصنفة حسب الدولة والتصنيف، أو شاهد الأفلام المجانية المعروضة على الإنترنت.
                 </p>
                 <div className="pt-2">
                   <button
@@ -301,9 +402,11 @@ export function TvPlayerStage({
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/55 backdrop-blur-[2px] pointer-events-none">
                 <Loader2 className="w-9 h-9 text-amber-400 animate-spin mb-3" />
                 <p className="text-sm font-medium text-slate-200">
-                  جاري الاتصال ببث {channel.name}...
+                  {activeMovie
+                    ? `جاري تحميل فيلم ${activeMovie.movie.title}...`
+                    : `جاري الاتصال ببث ${channel?.name}...`}
                 </p>
-                {useProxy && (
+                {!isMovieMode && useProxy && (
                   <p className="text-xs text-slate-400 mt-1">
                     جاري التمرير عبر خادم البث الآمن
                   </p>
@@ -333,7 +436,7 @@ export function TvPlayerStage({
                     <span>إعادة المحاولة</span>
                   </button>
 
-                  {channel.streams.length > 1 && (
+                  {!isMovieMode && channel && channel.streams.length > 1 && (
                     <button
                       type="button"
                       onClick={() =>
@@ -345,15 +448,17 @@ export function TvPlayerStage({
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={onNextChannel}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/15 hover:bg-white/5 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <span>القناة التالية</span>
-                  </button>
+                  {!isMovieMode && (
+                    <button
+                      type="button"
+                      onClick={onNextChannel}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/15 hover:bg-white/5 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <span>القناة التالية</span>
+                    </button>
+                  )}
 
-                  {channel.website && (
+                  {!isMovieMode && channel?.website && (
                     <a
                       href={channel.website}
                       target="_blank"
@@ -371,49 +476,117 @@ export function TvPlayerStage({
         )}
       </div>
 
+      {/* Movie Timeline Seek Bar */}
+      {activeMovie && (
+        <div className="border-t border-white/[0.08] px-4 py-2 sm:px-5 flex items-center gap-3 bg-[#0C0F14]">
+          <span className="font-mono tabular-nums text-[11px] text-slate-400 w-14 text-left shrink-0">
+            {formatTime(currentTime)}
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={duration > 0 ? duration : 100}
+            step={1}
+            value={Math.min(currentTime, duration || 100)}
+            onChange={(e) => handleSeek(Number(e.target.value))}
+            aria-label="شريط تقديم الفيلم"
+            className="flex-1 accent-sky-400 cursor-pointer"
+          />
+          <span className="font-mono tabular-nums text-[11px] text-slate-400 w-14 text-right shrink-0">
+            {formatTime(duration)}
+          </span>
+        </div>
+      )}
+
       {/* Player Telemetry & Controls Bar */}
-      {channel && (
+      {hasMedia && (
         <div className="border-t border-white/[0.08] px-4 py-3.5 sm:px-5 flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-4">
-            {/* Active Channel Identity */}
-            <div className="flex items-center gap-3.5 min-w-0">
-              <ChannelLogo src={channel.logo} name={channel.name} size="sm" />
-              <div className="min-w-0">
-                <div className="flex items-center gap-2.5">
-                  <h2 className="font-display text-base sm:text-lg font-semibold text-white truncate">
-                    {channel.name}
-                  </h2>
-                  {playbackState === 'playing' && (
-                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-400 whitespace-nowrap shrink-0">
-                      <span className="w-2 h-2 rounded-full bg-rose-500" aria-hidden="true" />
-                      <span>مباشر</span>
-                    </span>
-                  )}
+            {/* Active Media Identity */}
+            {activeMovie ? (
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="h-10 w-12 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-300 shrink-0">
+                  <Film className="w-5 h-5" />
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
-                  <span>{channel.countryFlag}</span>
-                  <span>{channel.countryNameAr}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {channel.categories.map((c) => getCategoryNameAr(c)).join('، ')}
-                  </span>
-                  {activeStream?.quality && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums text-amber-400/90">
-                        {activeStream.quality}
-                      </span>
-                    </>
-                  )}
-                  {useProxy && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="text-slate-400">بث عبر الوسيط</span>
-                    </>
-                  )}
+                <div className="min-w-0">
+                  <h2 dir="auto" className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                    {activeMovie.movie.title}
+                  </h2>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
+                    <span className="text-sky-400 font-medium">{activeMovie.movie.genre}</span>
+                    {activeMovie.movie.year && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">{activeMovie.movie.year}</span>
+                      </>
+                    )}
+                    {activeMovie.stream.quality && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-sky-300">
+                          {activeMovie.stream.quality}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
+            ) : channel ? (
+              <div className="flex items-center gap-3.5 min-w-0">
+                <ChannelLogo src={channel.logo} name={channel.name} size="sm" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2.5">
+                    <h2 className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                      {channel.name}
+                    </h2>
+                    {playbackState === 'playing' && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-400 whitespace-nowrap shrink-0">
+                        <span className="w-2 h-2 rounded-full bg-rose-500" aria-hidden="true" />
+                        <span>مباشر</span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
+                    <span>{channel.countryFlag}</span>
+                    <span>{channel.countryNameAr}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {channel.categories.map((c) => getCategoryNameAr(c)).join('، ')}
+                    </span>
+                    {channel.contentRating === 'movies_clips' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-medium text-sky-400">أفلام ومقاطع</span>
+                      </>
+                    )}
+                    {channel.isGeoRestricted && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-medium text-violet-300">
+                          {channel.hasOpenStream
+                            ? 'مشفرة إقليمياً (يتوفر مصدر مفتوح)'
+                            : 'مشفرة إقليمياً (قد تفتح في دول أخرى)'}
+                        </span>
+                      </>
+                    )}
+                    {activeStream?.quality && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-amber-400/90">
+                          {activeStream.quality}
+                        </span>
+                      </>
+                    )}
+                    {useProxy && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-slate-400">بث عبر الوسيط</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             {/* Playback & Zapping Controls */}
             <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -455,39 +628,43 @@ export function TvPlayerStage({
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={onPrevChannel}
-                title="القناة السابقة"
-                aria-label="القناة السابقة"
-                className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
+              {!isMovieMode && channel && (
+                <>
+                  <button
+                    type="button"
+                    onClick={onPrevChannel}
+                    title="القناة السابقة"
+                    aria-label="القناة السابقة"
+                    className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
 
-              <button
-                type="button"
-                onClick={onNextChannel}
-                title="القناة التالية"
-                aria-label="القناة التالية"
-                className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
+                  <button
+                    type="button"
+                    onClick={onNextChannel}
+                    title="القناة التالية"
+                    aria-label="القناة التالية"
+                    className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => onToggleFavorite(channel.id)}
-                aria-label={isFavorite ? 'إزالة من المفضلة' : 'إضافة للمفضلة'}
-                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isFavorite
-                    ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
-                    : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
-                }`}
-              >
-                <Heart className={`w-3.5 h-3.5 ${isFavorite ? 'fill-amber-400 text-amber-400' : ''}`} />
-                <span>{isFavorite ? 'في المفضلة' : 'مفضلة'}</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => onToggleFavorite(channel.id)}
+                    aria-label={isFavorite ? 'إزالة من المفضلة' : 'إضافة للمفضلة'}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      isFavorite
+                        ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                        : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200'
+                    }`}
+                  >
+                    <Heart className={`w-3.5 h-3.5 ${isFavorite ? 'fill-amber-400 text-amber-400' : ''}`} />
+                    <span>{isFavorite ? 'في المفضلة' : 'مفضلة'}</span>
+                  </button>
+                </>
+              )}
 
               {document.pictureInPictureEnabled && (
                 <button
@@ -514,27 +691,33 @@ export function TvPlayerStage({
           </div>
 
           {/* Multi-source switcher when a channel has multiple streams */}
-          {channel.streams.length > 1 && (
+          {!isMovieMode && channel && channel.streams.length > 1 && (
             <div className="flex items-center gap-2 pt-2 border-t border-white/[0.06] overflow-x-auto">
               <span className="text-xs text-slate-400 whitespace-nowrap shrink-0">
                 مصادر البث المتاحة:
               </span>
               <div className="flex items-center gap-1.5">
-                {channel.streams.map((s, idx) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => handleSwitchStream(idx)}
-                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      idx === streamIndex
-                        ? 'bg-amber-500 text-slate-950 font-semibold'
-                        : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1]'
-                    }`}
-                  >
-                    <span className="tabular-nums">مصدر {idx + 1}</span>
-                    {s.quality ? ` (${s.quality})` : ''}
-                  </button>
-                ))}
+                {channel.streams.map((s, idx) => {
+                  const isGeo =
+                    s.labels.some((l) => l.toLowerCase().includes('geo-block')) ||
+                    Boolean(s.title && /geo[-\s]?block/i.test(s.title));
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => handleSwitchStream(idx)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        idx === streamIndex
+                          ? 'bg-amber-500 text-slate-950 font-semibold'
+                          : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1]'
+                      }`}
+                    >
+                      <span className="tabular-nums">مصدر {idx + 1}</span>
+                      {s.quality ? ` (${s.quality})` : ''}
+                      {channel.isGeoRestricted ? (isGeo ? ' · مقيد إقليمياً' : ' · مفتوح') : ''}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}

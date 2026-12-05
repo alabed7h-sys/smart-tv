@@ -1,12 +1,13 @@
 export interface StreamSource {
   id: string;
   url: string;
-  proxyUrl?: string;
   quality: string | null;
   title: string | null;
   isHttps: boolean;
   labels: string[];
 }
+
+export type ContentRating = 'general' | 'movies_clips';
 
 export interface TvChannel {
   id: string;
@@ -19,6 +20,9 @@ export interface TvChannel {
   logo: string | null;
   website: string | null;
   streams: StreamSource[];
+  contentRating?: ContentRating;
+  isGeoRestricted?: boolean;
+  hasOpenStream?: boolean;
 }
 
 export interface TvCountry {
@@ -53,21 +57,27 @@ export interface ChannelsResponse {
   totalPages: number;
 }
 
-export interface IptvGroup {
+export interface FreeMovie {
   id: string;
-  name: string;
-  channelCount: number;
+  title: string;
+  year: string | null;
+  description: string | null;
+  genre: string;
+  poster: string;
+  downloads: number;
 }
 
-export interface IptvAccount {
+export interface MoviesResponse {
+  items: FreeMovie[];
+  total: number;
+  page: number;
+  totalPages: number;
+}
+
+export interface MovieStreamInfo {
   id: string;
-  name: string;
-  sourceType: 'm3u_url' | 'xtream' | 'm3u_text';
-  m3uUrl?: string;
-  serverUrl?: string;
-  username?: string;
-  updatedAt: string;
-  channels: TvChannel[];
-  groups: IptvGroup[];
+  streamUrl: string;
+  durationSeconds: number | null;
+  quality: string | null;
 }
 

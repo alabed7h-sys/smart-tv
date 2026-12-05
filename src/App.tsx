@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Film,
   Globe2,
   LayoutGrid,
   List,
-  Plus,
   RotateCcw,
   Search,
   Shuffle,
@@ -13,17 +13,26 @@ import {
 } from 'lucide-react';
 import { ChannelCard } from './components/ChannelCard';
 import { CountrySidebar } from './components/CountrySidebar';
-import { IptvAccountModal } from './components/IptvAccountModal';
-import { IptvSidebar } from './components/IptvSidebar';
+import { MovieCard } from './components/MovieCard';
+import { MOVIE_GENRES, MovieGenreSidebar } from './components/MovieGenreSidebar';
 import { TvPlayerStage } from './components/TvPlayerStage';
-import type { CatalogMeta, ChannelsResponse, IptvAccount, TvChannel } from './types/tv';
-import { deleteIptvAccount, loadIptvAccounts, saveIptvAccount } from './utils/iptvStorage';
+import type { ActiveMoviePlayback } from './components/TvPlayerStage';
+import type {
+  CatalogMeta,
+  ChannelsResponse,
+  FreeMovie,
+  MoviesResponse,
+  MovieStreamInfo,
+  TvChannel,
+} from './types/tv';
 
-type NavTab = 'all' | 'arab' | 'iptv' | 'favorites';
+type NavTab = 'all' | 'arab' | 'movies' | 'favorites';
+type RatingFilter = 'all' | 'movies_clips' | 'geo_restricted';
 
 const FAVORITES_KEY = 'worldtv_favorites_v1';
 const RECENT_KEY = 'worldtv_recent_v1';
 const PAGE_SIZE = 48;
+const MOVIES_PAGE_SIZE = 24;
 
 function readStoredIds(key: string): string[] {
   try {
@@ -45,6 +54,7 @@ export default function App() {
   const [showRecentOnly, setShowRecentOnly] = useState(false);
   const [selectedCountry, setSelectedCountry] = useState<string>('ALL');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [contentRatingFilter, setContentRatingFilter] = useState<RatingFilter>('all');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [hdOnly, setHdOnly] = useState(false);
@@ -62,31 +72,31 @@ export default function App() {
   const [channelsLoading, setChannelsLoading] = useState(true);
   const [channelsError, setChannelsError] = useState<string | null>(null);
 
-  const [activeChannel, setActiveChannel] = useState<TvChannel | null>(null);
-  const [favoriteIds, setFavoriteIds] = useState<string[]>(() => readStoredIds(FAVORITES_KEY));
-  const [recentIds, setRecentIds] = useState<string[]>(() => readStoredIds(RECENT_KEY));
+  // Free Movies State
+  const [selectedMovieGenre, setSelectedMovieGenre] = useState<string>('all');
+  const [moviesData, setMoviesData] = useState<MoviesResponse>({
+    items: [],
+    total: 0,
+    page: 1,
+    totalPages: 1,
+  });
+  const [moviesLoading, setMoviesLoading] = useState(false);
+  const [moviesError, setMoviesError] = useState<string | null>(null);
+  const [loadingMovieId, setLoadingMovieId] = useState<string | null>(null);
 
-  // IPTV Accounts state
-  const [iptvAccounts, setIptvAccounts] = useState<IptvAccount[]>([]);
-  const [activeIptvId, setActiveIptvId] = useState<string | null>(null);
-  const [selectedIptvGroup, setSelectedIptvGroup] = useState<string>('all');
-  const [isIptvModalOpen, setIsIptvModalOpen] = useState(false);
-  const [refreshingAccountId, setRefreshingAccountId] = useState<string | null>(null);
-  const [iptvNotice, setIptvNotice] = useState<string | null>(null);
+  const [activeChannel, setActiveChannel] = useState<TvChannel | null>(null);
+  const [activeMovie, setActiveMovie] = useState<ActiveMoviePlayback | null>(null);
+  const [favoriteIds, setFavoriteIds] = useState<string[]>(() =>
+    readStoredIds(FAVORITES_KEY).filter((id) => !id.startsWith('iptv_')),
+  );
+  const [recentIds, setRecentIds] = useState<string[]>(() =>
+    readStoredIds(RECENT_KEY).filter((id) => !id.startsWith('iptv_')),
+  );
+  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   const playerTopRef = useRef<HTMLDivElement | null>(null);
 
-  // Load saved IPTV accounts from IndexedDB on mount
-  useEffect(() => {
-    loadIptvAccounts().then((accounts) => {
-      setIptvAccounts(accounts);
-      if (accounts.length > 0) {
-        setActiveIptvId(accounts[0].id);
-      }
-    });
-  }, []);
-
-  // Debounce channel search query
+  // Debounce search query
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedQuery(searchInput.trim());
@@ -112,18 +122,24 @@ export default function App() {
     }
   }, [recentIds]);
 
-  const fetchMeta = useCallback(async () => {
-    setMetaLoading(true);
-    setMetaError(null);
+  const fetchMeta = useCallback(async (silent = false) => {
+    if (!silent) {
+      setMetaLoading(true);
+      setMetaError(null);
+    }
     try {
       const res = await fetch('/api/meta');
       if (!res.ok) throw new Error('فشل تحميل بيانات الدول والتصنيفات');
       const data = (await res.json()) as CatalogMeta;
       setMeta(data);
     } catch (err) {
-      setMetaError(err instanceof Error ? err.message : 'تعذر الاتصال بالخادم');
+      if (!silent) {
+        setMetaError(err instanceof Error ? err.message : 'تعذر الاتصال بالخادم');
+      }
     } finally {
-      setMetaLoading(false);
+      if (!silent) {
+        setMetaLoading(false);
+      }
     }
   }, []);
 
@@ -131,24 +147,38 @@ export default function App() {
     fetchMeta();
   }, [fetchMeta]);
 
-  const activeIptvAccount = useMemo(
-    () => iptvAccounts.find((a) => a.id === activeIptvId) || iptvAccounts[0] || null,
-    [iptvAccounts, activeIptvId],
-  );
+  // Fetch Free Movies when in movies tab
+  const fetchMovies = useCallback(async () => {
+    if (activeTab !== 'movies') return;
+    setMoviesLoading(true);
+    setMoviesError(null);
+    try {
+      const params = new URLSearchParams();
+      params.set('genre', selectedMovieGenre);
+      params.set('page', String(page));
+      params.set('limit', String(MOVIES_PAGE_SIZE));
+      if (debouncedQuery) params.set('q', debouncedQuery);
 
-  const allIptvChannelsById = useMemo(() => {
-    const map = new Map<string, TvChannel>();
-    for (const acc of iptvAccounts) {
-      for (const ch of acc.channels) {
-        map.set(ch.id, ch);
+      const res = await fetch(`/api/movies?${params.toString()}`);
+      const data = (await res.json()) as MoviesResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'تعذر تحميل الأفلام المجانية');
       }
+      setMoviesData(data);
+    } catch (err) {
+      setMoviesError(err instanceof Error ? err.message : 'حدث خطأ أثناء تحميل الأفلام');
+    } finally {
+      setMoviesLoading(false);
     }
-    return map;
-  }, [iptvAccounts]);
+  }, [activeTab, selectedMovieGenre, page, debouncedQuery]);
 
-  // Fetch public catalog channels when not in IPTV tab
+  useEffect(() => {
+    fetchMovies();
+  }, [fetchMovies]);
+
+  // Fetch public catalog channels when in TV / Arab / Favorites tabs
   const fetchPublicChannels = useCallback(async () => {
-    if (activeTab === 'iptv') {
+    if (activeTab === 'movies') {
       setChannelsLoading(false);
       setChannelsError(null);
       return;
@@ -171,62 +201,27 @@ export default function App() {
     setChannelsError(null);
 
     try {
-      const publicIds = activeIdsList
-        ? activeIdsList.filter((id) => !id.startsWith('iptv_'))
-        : null;
-      const iptvMatched = activeIdsList
-        ? activeIdsList
-            .map((id) => allIptvChannelsById.get(id))
-            .filter((ch): ch is TvChannel => Boolean(ch))
-        : [];
+      const params = new URLSearchParams();
+      params.set('country', selectedCountry);
+      params.set('category', selectedCategory);
+      params.set('contentRating', contentRatingFilter);
+      params.set('page', String(page));
+      params.set('limit', String(PAGE_SIZE));
+      if (debouncedQuery) params.set('q', debouncedQuery);
+      if (hdOnly) params.set('hdOnly', 'true');
+      if (httpsOnly) params.set('httpsOnly', 'true');
+      if (activeIdsList) params.set('ids', activeIdsList.slice(0, 150).join(','));
 
-      let publicResponse: ChannelsResponse = { items: [], total: 0, page: 1, totalPages: 1 };
+      const res = await fetch(`/api/channels?${params.toString()}`);
+      if (!res.ok) throw new Error('تعذر تحميل قائمة القنوات');
+      const data = (await res.json()) as ChannelsResponse;
 
-      if (!publicIds || publicIds.length > 0) {
-        const params = new URLSearchParams();
-        params.set('country', selectedCountry);
-        params.set('category', selectedCategory);
-        params.set('page', String(page));
-        params.set('limit', String(PAGE_SIZE));
-        if (debouncedQuery) params.set('q', debouncedQuery);
-        if (hdOnly) params.set('hdOnly', 'true');
-        if (httpsOnly) params.set('httpsOnly', 'true');
-        if (publicIds) params.set('ids', publicIds.slice(0, 150).join(','));
-
-        const res = await fetch(`/api/channels?${params.toString()}`);
-        if (!res.ok) throw new Error('تعذر تحميل قائمة القنوات');
-        publicResponse = (await res.json()) as ChannelsResponse;
+      if (showRecentOnly && recentIds.length > 0) {
+        const orderMap = new Map(recentIds.map((id, index) => [id, index]));
+        data.items.sort((a, b) => (orderMap.get(a.id) ?? 999) - (orderMap.get(b.id) ?? 999));
       }
-
-      if (activeIdsList && iptvMatched.length > 0) {
-        const qLower = debouncedQuery.toLowerCase();
-        const filteredIptv = iptvMatched.filter((ch) => {
-          if (qLower && !ch.name.toLowerCase().includes(qLower)) return false;
-          if (hdOnly && !ch.streams.some((s) => /720|1080|2160|4K|FHD|HD/i.test(s.quality || ''))) {
-            return false;
-          }
-          return true;
-        });
-        const combined = [...filteredIptv, ...publicResponse.items];
-        if (showRecentOnly) {
-          const orderMap = new Map(recentIds.map((id, idx) => [id, idx]));
-          combined.sort((a, b) => (orderMap.get(a.id) ?? 999) - (orderMap.get(b.id) ?? 999));
-        }
-        setChannelsData({
-          items: combined,
-          total: combined.length,
-          page: 1,
-          totalPages: 1,
-        });
-      } else {
-        if (showRecentOnly && recentIds.length > 0) {
-          const orderMap = new Map(recentIds.map((id, index) => [id, index]));
-          publicResponse.items.sort(
-            (a, b) => (orderMap.get(a.id) ?? 999) - (orderMap.get(b.id) ?? 999),
-          );
-        }
-        setChannelsData(publicResponse);
-      }
+      setChannelsData(data);
+      fetchMeta(true);
     } catch (err) {
       setChannelsError(err instanceof Error ? err.message : 'حدث خطأ غير متوقع');
     } finally {
@@ -237,63 +232,44 @@ export default function App() {
     showRecentOnly,
     selectedCountry,
     selectedCategory,
+    contentRatingFilter,
     debouncedQuery,
     hdOnly,
     httpsOnly,
     page,
     favoriteIds,
     recentIds,
-    allIptvChannelsById,
   ]);
 
   useEffect(() => {
     fetchPublicChannels();
   }, [fetchPublicChannels]);
 
-  // Client-side filtered view for IPTV tab
-  const iptvFilteredView = useMemo<ChannelsResponse>(() => {
-    if (activeTab !== 'iptv' || !activeIptvAccount) {
-      return { items: [], total: 0, page: 1, totalPages: 1 };
-    }
-    const qLower = debouncedQuery.toLowerCase();
-    const filtered = activeIptvAccount.channels.filter((ch) => {
-      if (selectedIptvGroup !== 'all' && !ch.categories.includes(selectedIptvGroup)) {
-        return false;
-      }
-      if (hdOnly && !ch.streams.some((s) => /720|1080|2160|4K|FHD|HD/i.test(s.quality || ''))) {
-        return false;
-      }
-      if (httpsOnly && !ch.streams.some((s) => s.isHttps)) {
-        return false;
-      }
-      if (qLower) {
-        const matchName = ch.name.toLowerCase().includes(qLower);
-        const matchGroup = ch.countryNameAr.toLowerCase().includes(qLower);
-        if (!matchName && !matchGroup) return false;
-      }
-      return true;
-    });
-
-    const total = filtered.length;
-    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-    const safePage = Math.min(page, totalPages);
-    const start = (safePage - 1) * PAGE_SIZE;
-
-    return {
-      items: filtered.slice(start, start + PAGE_SIZE),
-      total,
-      page: safePage,
-      totalPages,
-    };
-  }, [activeTab, activeIptvAccount, selectedIptvGroup, debouncedQuery, hdOnly, httpsOnly, page]);
-
-  const displayedData = activeTab === 'iptv' ? iptvFilteredView : channelsData;
-
   const handleSelectChannel = useCallback((channel: TvChannel) => {
+    setActiveMovie(null);
     setActiveChannel(channel);
     setRecentIds((prev) => [channel.id, ...prev.filter((id) => id !== channel.id)].slice(0, 40));
     if (window.innerWidth < 1024) {
       playerTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, []);
+
+  const handleSelectMovie = useCallback(async (movie: FreeMovie) => {
+    setLoadingMovieId(movie.id);
+    setNoticeMessage(null);
+    try {
+      const res = await fetch(`/api/movies/${encodeURIComponent(movie.id)}/stream`);
+      const data = (await res.json()) as MovieStreamInfo & { error?: string };
+      if (!res.ok || !data.streamUrl) {
+        throw new Error(data.error || 'تعذر تشغيل هذا الفيلم');
+      }
+      setActiveChannel(null);
+      setActiveMovie({ movie, stream: data });
+      playerTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      setNoticeMessage(err instanceof Error ? err.message : 'تعذر تجهيز رابط الفيلم.');
+    } finally {
+      setLoadingMovieId(null);
     }
   }, []);
 
@@ -303,22 +279,58 @@ export default function App() {
     );
   }, []);
 
-  const handleRandomChannel = useCallback(async () => {
-    if (activeTab === 'iptv' && iptvFilteredView.total > 0) {
-      const pool = activeIptvAccount?.channels.filter((ch) =>
-        selectedIptvGroup === 'all' ? true : ch.categories.includes(selectedIptvGroup),
-      );
-      if (pool && pool.length > 0) {
-        const pick = pool[Math.floor(Math.random() * pool.length)];
-        handleSelectChannel(pick);
-        return;
+  const handleStreamFailed = useCallback(
+    async (channel: TvChannel, streamId: string) => {
+      try {
+        const res = await fetch(`/api/channels/${encodeURIComponent(channel.id)}/prune-stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ streamId, playbackFailed: true }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          removedChannel?: boolean;
+          channel?: TvChannel;
+        };
+
+        if (data.removedChannel) {
+          setChannelsData((prev) => ({
+            ...prev,
+            items: prev.items.filter((c) => c.id !== channel.id),
+            total: Math.max(0, prev.total - 1),
+          }));
+          setFavoriteIds((prev) => prev.filter((id) => id !== channel.id));
+          setRecentIds((prev) => prev.filter((id) => id !== channel.id));
+          setActiveChannel((prev) => (prev?.id === channel.id ? null : prev));
+          setNoticeMessage(`تم حذف قناة "${channel.name}" لأن رابط البث الخاص بها لا يعمل.`);
+          fetchMeta(true);
+        } else if (data.channel) {
+          const updated = data.channel;
+          setChannelsData((prev) => ({
+            ...prev,
+            items: prev.items.map((c) => (c.id === updated.id ? updated : c)),
+          }));
+          setActiveChannel((prev) => (prev?.id === updated.id ? updated : prev));
+        }
+      } catch {
+        // Ignore transient network errors while reporting broken stream
       }
+    },
+    [fetchMeta],
+  );
+
+  const handleRandomChannel = useCallback(async () => {
+    if (activeTab === 'movies' && moviesData.items.length > 0) {
+      const pick = moviesData.items[Math.floor(Math.random() * moviesData.items.length)];
+      handleSelectMovie(pick);
+      return;
     }
 
     try {
       const params = new URLSearchParams();
       params.set('country', selectedCountry);
       params.set('category', selectedCategory);
+      params.set('contentRating', contentRatingFilter);
       const res = await fetch(`/api/channels/random?${params.toString()}`);
       if (!res.ok) return;
       const channel = (await res.json()) as TvChannel;
@@ -328,17 +340,17 @@ export default function App() {
     }
   }, [
     activeTab,
-    iptvFilteredView.total,
-    activeIptvAccount,
-    selectedIptvGroup,
+    moviesData.items,
+    handleSelectMovie,
     selectedCountry,
     selectedCategory,
+    contentRatingFilter,
     handleSelectChannel,
   ]);
 
   const handleNextOrPrev = useCallback(
     (direction: 1 | -1) => {
-      const list = displayedData.items;
+      const list = channelsData.items;
       if (list.length === 0) return;
       if (!activeChannel) {
         handleSelectChannel(list[0]);
@@ -352,14 +364,14 @@ export default function App() {
       const nextIdx = (idx + direction + list.length) % list.length;
       handleSelectChannel(list[nextIdx]);
     },
-    [displayedData.items, activeChannel, handleSelectChannel],
+    [channelsData.items, activeChannel, handleSelectChannel],
   );
 
   const handleNavTab = (tab: NavTab) => {
     setActiveTab(tab);
     setShowRecentOnly(false);
     setPage(1);
-    setIptvNotice(null);
+    setNoticeMessage(null);
     if (tab === 'arab') {
       setSelectedCountry('ARAB');
     } else if (tab === 'all') {
@@ -378,65 +390,9 @@ export default function App() {
     }
   };
 
-  const handleAccountAdded = async (account: IptvAccount) => {
-    await saveIptvAccount(account);
-    setIptvAccounts((prev) => [account, ...prev.filter((a) => a.id !== account.id)]);
-    setActiveIptvId(account.id);
-    setSelectedIptvGroup('all');
-    setShowRecentOnly(false);
-    setActiveTab('iptv');
+  const handleRatingFilterChange = (next: RatingFilter) => {
+    setContentRatingFilter(next);
     setPage(1);
-    setIptvNotice(
-      `تمت إضافة "${account.name}" بنجاح (${account.channels.length.toLocaleString('en-US')} قناة).`,
-    );
-  };
-
-  const handleRefreshAccount = async (account: IptvAccount) => {
-    if (!account.m3uUrl) return;
-    setRefreshingAccountId(account.id);
-    setIptvNotice(null);
-    try {
-      const res = await fetch('/api/iptv/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: account.m3uUrl, accountId: account.id }),
-      });
-      const data = (await res.json()) as {
-        error?: string;
-        channels?: TvChannel[];
-        groups?: IptvAccount['groups'];
-      };
-      if (!res.ok || !data.channels || !data.groups) {
-        throw new Error(data.error || 'تعذر تحديث قائمة الاشتراك');
-      }
-      const updated: IptvAccount = {
-        ...account,
-        updatedAt: new Date().toISOString(),
-        channels: data.channels,
-        groups: data.groups,
-      };
-      await saveIptvAccount(updated);
-      setIptvAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
-      setIptvNotice(
-        `تم تحديث "${updated.name}" (${updated.channels.length.toLocaleString('en-US')} قناة).`,
-      );
-    } catch (err) {
-      setIptvNotice(err instanceof Error ? err.message : 'تعذر تحديث الاشتراك.');
-    } finally {
-      setRefreshingAccountId(null);
-    }
-  };
-
-  const handleDeleteAccount = async (accountId: string) => {
-    await deleteIptvAccount(accountId);
-    setIptvAccounts((prev) => {
-      const next = prev.filter((a) => a.id !== accountId);
-      if (activeIptvId === accountId) {
-        setActiveIptvId(next[0]?.id ?? null);
-        setSelectedIptvGroup('all');
-      }
-      return next;
-    });
   };
 
   const resetFilters = () => {
@@ -444,31 +400,30 @@ export default function App() {
     setShowRecentOnly(false);
     setSelectedCountry('ALL');
     setSelectedCategory('all');
-    setSelectedIptvGroup('all');
+    setSelectedMovieGenre('all');
+    setContentRatingFilter('all');
     setSearchInput('');
     setDebouncedQuery('');
     setHdOnly(false);
     setHttpsOnly(false);
     setPage(1);
-    setIptvNotice(null);
+    setNoticeMessage(null);
   };
 
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
 
   const activeSectionTitle = useMemo(() => {
+    if (activeTab === 'movies') {
+      const foundGenre = MOVIE_GENRES.find((g) => g.id === selectedMovieGenre);
+      return foundGenre ? foundGenre.label : 'أفلام مجانية على الإنترنت';
+    }
     if (showRecentOnly) return 'المشاهدة مؤخراً';
     if (activeTab === 'favorites') return 'القنوات المفضلة';
-    if (activeTab === 'iptv') {
-      if (!activeIptvAccount) return 'قوائم IPTV الخاصة';
-      return selectedIptvGroup === 'all'
-        ? activeIptvAccount.name
-        : `${activeIptvAccount.name} · ${selectedIptvGroup}`;
-    }
     if (selectedCountry === 'ALL') return 'جميع دول العالم';
     if (selectedCountry === 'ARAB') return 'الدول العربية';
     const found = meta?.countries.find((c) => c.code === selectedCountry);
     return found ? `${found.flag} ${found.nameAr}` : selectedCountry;
-  }, [showRecentOnly, activeTab, activeIptvAccount, selectedIptvGroup, selectedCountry, meta?.countries]);
+  }, [activeTab, selectedMovieGenre, showRecentOnly, selectedCountry, meta?.countries]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#090B0F] text-slate-100">
@@ -512,14 +467,14 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => handleNavTab('iptv')}
+            onClick={() => handleNavTab('movies')}
             className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === 'iptv' && !showRecentOnly
-                ? 'text-white border-amber-500'
+              activeTab === 'movies'
+                ? 'text-sky-300 border-sky-400'
                 : 'text-slate-400 border-transparent hover:text-white'
             }`}
           >
-            قوائم IPTV
+            أفلام مجانية
           </button>
           <button
             type="button"
@@ -542,32 +497,22 @@ export default function App() {
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Shuffle className="w-3.5 h-3.5" />
-            <span>قناة عشوائية</span>
+            <span>{activeTab === 'movies' ? 'فيلم عشوائي' : 'قناة عشوائية'}</span>
           </button>
         </div>
       </header>
 
       {/* Main Workspace */}
       <div className="flex-1 flex min-w-0">
-        {/* Contextual Sidebar: IPTV Bouquets or World Countries */}
-        {activeTab === 'iptv' ? (
-          <IptvSidebar
-            accounts={iptvAccounts}
-            activeAccount={activeIptvAccount}
-            selectedGroup={selectedIptvGroup}
-            onSelectAccount={(id) => {
-              setActiveIptvId(id);
-              setSelectedIptvGroup('all');
+        {/* Contextual Sidebar */}
+        {activeTab === 'movies' ? (
+          <MovieGenreSidebar
+            selectedGenre={selectedMovieGenre}
+            totalMovies={moviesData.total}
+            onSelectGenre={(genreId) => {
+              setSelectedMovieGenre(genreId);
               setPage(1);
             }}
-            onSelectGroup={(groupId) => {
-              setSelectedIptvGroup(groupId);
-              setPage(1);
-            }}
-            onAddAccount={() => setIsIptvModalOpen(true)}
-            onRefreshAccount={handleRefreshAccount}
-            onDeleteAccount={handleDeleteAccount}
-            refreshingAccountId={refreshingAccountId}
             isOpenMobile={isMobileSidebarOpen}
             onCloseMobile={() => setIsMobileSidebarOpen(false)}
           />
@@ -585,15 +530,17 @@ export default function App() {
 
         {/* Main Broadcast Viewport */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 space-y-6 max-w-[1440px] mx-auto w-full">
-          {/* Live TV Player Stage */}
+          {/* Live TV / Movie Player Stage */}
           <div ref={playerTopRef}>
             <TvPlayerStage
               channel={activeChannel}
+              activeMovie={activeMovie}
               isFavorite={activeChannel ? favoriteSet.has(activeChannel.id) : false}
               onToggleFavorite={handleToggleFavorite}
               onNextChannel={() => handleNextOrPrev(1)}
               onPrevChannel={() => handleNextOrPrev(-1)}
               onRandomChannel={handleRandomChannel}
+              onStreamFailed={handleStreamFailed}
             />
           </div>
 
@@ -603,7 +550,7 @@ export default function App() {
               [
                 ['all', 'جميع القنوات'],
                 ['arab', 'الدول العربية'],
-                ['iptv', 'قوائم IPTV'],
+                ['movies', 'أفلام مجانية'],
                 ['favorites', 'المفضلة'],
               ] as const
             ).map(([tabId, label]) => (
@@ -622,13 +569,13 @@ export default function App() {
             ))}
           </div>
 
-          {/* IPTV Import Notification */}
-          {iptvNotice && (
+          {/* Notice Banner */}
+          {noticeMessage && (
             <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-amber-200">
-              <span>{iptvNotice}</span>
+              <span>{noticeMessage}</span>
               <button
                 type="button"
-                onClick={() => setIptvNotice(null)}
+                onClick={() => setNoticeMessage(null)}
                 className="text-amber-300 hover:text-white shrink-0 cursor-pointer"
               >
                 إغلاق
@@ -637,7 +584,7 @@ export default function App() {
           )}
 
           {/* Directory Controls & Search Toolbar */}
-          <section aria-label="تصفية القنوات" className="space-y-4">
+          <section aria-label="تصفية المحتوى" className="space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               {/* Context Heading & Count */}
               <div className="flex items-center gap-3 flex-wrap">
@@ -646,8 +593,12 @@ export default function App() {
                   onClick={() => setIsMobileSidebarOpen(true)}
                   className="lg:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#151A24] border border-white/[0.1] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Globe2 className="w-3.5 h-3.5 text-amber-400" />
-                  <span>{activeTab === 'iptv' ? 'الاشتراكات والباقات' : 'اختر الدولة'}</span>
+                  {activeTab === 'movies' ? (
+                    <Film className="w-3.5 h-3.5 text-sky-400" />
+                  ) : (
+                    <Globe2 className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  <span>{activeTab === 'movies' ? 'أقسام الأفلام' : 'اختر الدولة'}</span>
                 </button>
 
                 <div>
@@ -655,17 +606,21 @@ export default function App() {
                     {activeSectionTitle}
                   </h2>
                   <p className="text-xs text-slate-400 tabular-nums mt-0.5">
-                    {channelsLoading && activeTab !== 'iptv'
-                      ? 'جاري تحميل القنوات...'
-                      : `${displayedData.total.toLocaleString('en-US')} قناة متاحة`}
-                    {activeTab !== 'iptv' && meta && !channelsLoading
+                    {activeTab === 'movies'
+                      ? moviesLoading
+                        ? 'جاري تحميل الأفلام المجانية...'
+                        : `${moviesData.total.toLocaleString('en-US')} فيلم مجاني متاح`
+                      : channelsLoading
+                        ? 'جاري تحميل القنوات...'
+                        : `${channelsData.total.toLocaleString('en-US')} قناة متاحة`}
+                    {activeTab !== 'movies' && meta && !channelsLoading
                       ? ` · من إجمالي ${meta.countries.length.toLocaleString('en-US')} دولة`
                       : ''}
                   </p>
                 </div>
               </div>
 
-              {/* Search + Add IPTV + Quality Filters + View Toggle */}
+              {/* Search + Action Filters */}
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative flex-1 sm:flex-initial sm:w-60">
                   <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -674,148 +629,163 @@ export default function App() {
                     value={searchInput}
                     onChange={(e) => setSearchInput(e.target.value)}
                     placeholder={
-                      activeTab === 'iptv'
-                        ? 'ابحث باسم القناة أو الباقة...'
+                      activeTab === 'movies'
+                        ? 'ابحث عن فيلم مجاني...'
                         : 'ابحث باسم القناة أو الدولة...'
                     }
                     className="w-full bg-[#11151C] border border-white/[0.09] rounded-lg pr-9 pl-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60"
                   />
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setIsIptvModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#161C27] border border-amber-500/35 text-amber-300 hover:bg-amber-500/15 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>إضافة اشتراك IPTV</span>
-                </button>
+                {activeTab !== 'movies' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowRecentOnly((v) => !v);
+                        setPage(1);
+                      }}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        showRecentOnly
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                          : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                      }`}
+                    >
+                      السجل
+                    </button>
 
-                {activeTab !== 'iptv' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowRecentOnly((v) => !v);
-                      setPage(1);
-                    }}
-                    className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      showRecentOnly
-                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                        : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
-                    }`}
-                  >
-                    السجل
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHdOnly((v) => !v);
+                        setPage(1);
+                      }}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        hdOnly
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                          : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                      }`}
+                    >
+                      جودة HD
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHttpsOnly((v) => !v);
+                        setPage(1);
+                      }}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        httpsOnly
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                          : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                      }`}
+                    >
+                      بث مباشر سريع
+                    </button>
+
+                    <div className="flex items-center p-1 bg-[#11151C] border border-white/[0.08] rounded-lg">
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('grid')}
+                        aria-label="عرض شبكي"
+                        className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                          viewMode === 'grid'
+                            ? 'bg-white/10 text-white'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <LayoutGrid className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('list')}
+                        aria-label="عرض قائمة"
+                        className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                          viewMode === 'list'
+                            ? 'bg-white/10 text-white'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <List className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </>
                 )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHdOnly((v) => !v);
-                    setPage(1);
-                  }}
-                  className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    hdOnly
-                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                      : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
-                  }`}
-                >
-                  جودة HD
-                </button>
-
-                {activeTab !== 'iptv' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHttpsOnly((v) => !v);
-                      setPage(1);
-                    }}
-                    className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      httpsOnly
-                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                        : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
-                    }`}
-                  >
-                    بث مباشر سريع
-                  </button>
-                )}
-
-                <div className="flex items-center p-1 bg-[#11151C] border border-white/[0.08] rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('grid')}
-                    aria-label="عرض شبكي"
-                    className={`p-1.5 rounded-md transition-colors cursor-pointer ${
-                      viewMode === 'grid'
-                        ? 'bg-white/10 text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <LayoutGrid className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('list')}
-                    aria-label="عرض قائمة"
-                    className={`p-1.5 rounded-md transition-colors cursor-pointer ${
-                      viewMode === 'list'
-                        ? 'bg-white/10 text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <List className="w-3.5 h-3.5" />
-                  </button>
-                </div>
               </div>
             </div>
 
-            {/* Category / Bouquet Filter Tabs */}
-            {activeTab === 'iptv' ? (
-              activeIptvAccount && activeIptvAccount.groups.length > 0 && (
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1.5">
+            {/* Content Classification Bar + Color Key */}
+            {activeTab !== 'movies' && (
+              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0E1218] border border-white/[0.07]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs text-slate-400 ml-1 whitespace-nowrap">تصنيف المحتوى:</span>
                   <button
                     type="button"
-                    onClick={() => {
-                      setSelectedIptvGroup('all');
-                      setPage(1);
-                    }}
-                    className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      selectedIptvGroup === 'all'
-                        ? 'bg-amber-500 text-slate-950 font-semibold'
-                        : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
+                    onClick={() => handleRatingFilterChange('all')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      contentRatingFilter === 'all'
+                        ? 'bg-white/15 text-white'
+                        : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
                     }`}
                   >
-                    جميع الباقات
+                    الكل
                   </button>
-                  {activeIptvAccount.groups.slice(0, 40).map((group) => {
-                    const active = selectedIptvGroup === group.id;
-                    return (
-                      <button
-                        key={group.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedIptvGroup(group.id);
-                          setPage(1);
-                        }}
-                        className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          active
-                            ? 'bg-amber-500 text-slate-950 font-semibold'
-                            : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
-                        }`}
-                      >
-                        <span>{group.name}</span>
-                        <span
-                          className={`font-mono tabular-nums text-[11px] ${
-                            active ? 'text-slate-900/80' : 'text-slate-500'
-                          }`}
-                        >
-                          {group.channelCount.toLocaleString('en-US')}
-                        </span>
-                      </button>
-                    );
-                  })}
+                  <button
+                    type="button"
+                    onClick={() => handleRatingFilterChange('movies_clips')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      contentRatingFilter === 'movies_clips'
+                        ? 'bg-sky-500/20 text-sky-300 border-sky-400/60 font-semibold'
+                        : 'bg-[#0E1821] text-sky-300/85 border-sky-500/30 hover:border-sky-400/55'
+                    }`}
+                  >
+                    قنوات أفلام ومقاطع
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRatingFilterChange('geo_restricted')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      contentRatingFilter === 'geo_restricted'
+                        ? 'bg-violet-500/20 text-violet-200 border-violet-400/65 font-semibold'
+                        : 'bg-[#141122] text-violet-300/90 border-violet-500/30 hover:border-violet-400/60'
+                    }`}
+                  >
+                    مشفرة إقليمياً (مفتوحة بدول أخرى)
+                  </button>
                 </div>
-              )
+
+                <span className="text-[11px] text-slate-500">
+                  تمييز الألوان: <span className="text-sky-400">سماوي للأفلام والمقاطع</span> ·{' '}
+                  <span className="text-violet-400">بنفسجي للمشفرة إقليمياً والمفتوحة ببعض الدول</span>
+                </span>
+              </div>
+            )}
+
+            {/* Category / Movie Genre Filter Tabs */}
+            {activeTab === 'movies' ? (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1.5">
+                {MOVIE_GENRES.map((genre) => {
+                  const active = selectedMovieGenre === genre.id;
+                  return (
+                    <button
+                      key={genre.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedMovieGenre(genre.id);
+                        setPage(1);
+                      }}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-sky-500 text-slate-950 font-semibold'
+                          : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-sky-400/40'
+                      }`}
+                    >
+                      {genre.label}
+                    </button>
+                  );
+                })}
+              </div>
             ) : (
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1.5">
                 <button
@@ -835,6 +805,7 @@ export default function App() {
 
                 {meta?.categories.map((cat) => {
                   const active = selectedCategory === cat.id;
+                  const isGeoCat = cat.id === 'geo_restricted';
                   return (
                     <button
                       key={cat.id}
@@ -845,14 +816,24 @@ export default function App() {
                       }}
                       className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         active
-                          ? 'bg-amber-500 text-slate-950 font-semibold'
-                          : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
+                          ? isGeoCat
+                            ? 'bg-violet-500 text-white font-semibold'
+                            : 'bg-amber-500 text-slate-950 font-semibold'
+                          : isGeoCat
+                            ? 'bg-[#141122] text-violet-300 border border-violet-500/35 hover:border-violet-400/60'
+                            : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
                       }`}
                     >
                       <span>{cat.nameAr}</span>
                       <span
                         className={`font-mono tabular-nums text-[11px] ${
-                          active ? 'text-slate-900/80' : 'text-slate-500'
+                          active
+                            ? isGeoCat
+                              ? 'text-violet-100'
+                              : 'text-slate-900/80'
+                            : isGeoCat
+                              ? 'text-violet-300/75'
+                              : 'text-slate-500'
                         }`}
                       >
                         {cat.channelCount.toLocaleString('en-US')}
@@ -864,8 +845,27 @@ export default function App() {
             )}
           </section>
 
-          {/* Error Banner */}
-          {activeTab !== 'iptv' && (metaError || channelsError) && (
+          {/* Error Banners */}
+          {activeTab === 'movies' && moviesError && (
+            <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-rose-200">
+                  تعذر جلب الأفلام المجانية
+                </h3>
+                <p className="text-xs text-rose-300/80 mt-1">{moviesError}</p>
+              </div>
+              <button
+                type="button"
+                onClick={fetchMovies}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>إعادة المحاولة</span>
+              </button>
+            </div>
+          )}
+
+          {activeTab !== 'movies' && (metaError || channelsError) && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h3 className="font-display text-sm font-semibold text-rose-200">
@@ -889,8 +889,98 @@ export default function App() {
             </div>
           )}
 
-          {/* Channels Grid / List */}
-          {activeTab !== 'iptv' && (channelsLoading || metaLoading) ? (
+          {/* Content Grid / List */}
+          {activeTab === 'movies' ? (
+            moviesLoading ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
+                {Array.from({ length: 8 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="h-[290px] rounded-xl bg-[#0E1821] border border-sky-500/20 animate-pulse overflow-hidden"
+                  >
+                    <div className="aspect-[4/3] bg-white/[0.05]" />
+                    <div className="p-3.5 space-y-2">
+                      <div className="h-4 w-3/4 rounded bg-white/[0.06]" />
+                      <div className="h-3 w-full rounded bg-white/[0.04]" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : moviesData.items.length === 0 ? (
+              <div className="bg-[#11151C] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
+                <div className="w-12 h-12 rounded-full bg-sky-500/10 border border-sky-500/30 flex items-center justify-center mx-auto mb-3 text-sky-400">
+                  <Film className="w-5 h-5" />
+                </div>
+                <h3 className="font-display text-base font-semibold text-white">
+                  لا توجد أفلام مطابقة لبحثك
+                </h3>
+                <p className="text-xs text-slate-400 mt-1.5">
+                  جرب تغيير التصنيف أو البحث بعنوان آخر.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedMovieGenre('all');
+                    setSearchInput('');
+                    setDebouncedQuery('');
+                    setPage(1);
+                  }}
+                  className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>عرض جميع الأفلام</span>
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
+                  {moviesData.items.map((movie) => (
+                    <MovieCard
+                      key={movie.id}
+                      movie={movie}
+                      isActive={activeMovie?.movie.id === movie.id}
+                      isLoadingStream={loadingMovieId === movie.id}
+                      onSelect={handleSelectMovie}
+                    />
+                  ))}
+                </div>
+
+                {moviesData.totalPages > 1 && (
+                  <div className="flex items-center justify-between gap-4 pt-4 border-t border-white/[0.08]">
+                    <button
+                      type="button"
+                      disabled={page <= 1}
+                      onClick={() => {
+                        setPage((p) => Math.max(1, p - 1));
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#11151C] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                      <span>الصفحة السابقة</span>
+                    </button>
+
+                    <span className="text-xs text-slate-400 font-mono tabular-nums">
+                      صفحة {moviesData.page} من {moviesData.totalPages.toLocaleString('en-US')}
+                    </span>
+
+                    <button
+                      type="button"
+                      disabled={page >= moviesData.totalPages}
+                      onClick={() => {
+                        setPage((p) => Math.min(moviesData.totalPages, p + 1));
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#11151C] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                    >
+                      <span>الصفحة التالية</span>
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+              </>
+            )
+          ) : channelsLoading || metaLoading ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5">
               {Array.from({ length: 12 }).map((_, idx) => (
                 <div
@@ -905,27 +995,7 @@ export default function App() {
                 </div>
               ))}
             </div>
-          ) : activeTab === 'iptv' && !activeIptvAccount ? (
-            <div className="bg-[#11151C] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
-              <div className="w-12 h-12 rounded-full bg-amber-500/10 border border-amber-500/30 flex items-center justify-center mx-auto mb-3 text-amber-400">
-                <Tv className="w-5 h-5" />
-              </div>
-              <h3 className="font-display text-base font-semibold text-white">
-                لم تضف أي اشتراك IPTV بعد
-              </h3>
-              <p className="text-xs text-slate-400 mt-1.5 max-w-md mx-auto leading-relaxed">
-                أضف رابط M3U / M3U8 الخاص باشتراكك أو بيانات Xtream Codes أو ارفع ملف M3U من جهازك لتصفح ومشاهدة قنواتك مصنفة حسب الباقات.
-              </p>
-              <button
-                type="button"
-                onClick={() => setIsIptvModalOpen(true)}
-                className="mt-5 inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                <span>إضافة اشتراك IPTV الآن</span>
-              </button>
-            </div>
-          ) : displayedData.items.length === 0 ? (
+          ) : channelsData.items.length === 0 ? (
             <div className="bg-[#11151C] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
               <div className="w-12 h-12 rounded-full bg-white/[0.04] border border-white/[0.08] flex items-center justify-center mx-auto mb-3 text-slate-400">
                 <Tv className="w-5 h-5" />
@@ -962,7 +1032,7 @@ export default function App() {
                     : 'space-y-2'
                 }
               >
-                {displayedData.items.map((channel) => (
+                {channelsData.items.map((channel) => (
                   <ChannelCard
                     key={channel.id}
                     channel={channel}
@@ -976,7 +1046,7 @@ export default function App() {
               </div>
 
               {/* Pagination */}
-              {displayedData.totalPages > 1 && (
+              {channelsData.totalPages > 1 && (
                 <div className="flex items-center justify-between gap-4 pt-4 border-t border-white/[0.08]">
                   <button
                     type="button"
@@ -992,14 +1062,14 @@ export default function App() {
                   </button>
 
                   <span className="text-xs text-slate-400 font-mono tabular-nums">
-                    صفحة {displayedData.page} من {displayedData.totalPages}
+                    صفحة {channelsData.page} من {channelsData.totalPages}
                   </span>
 
                   <button
                     type="button"
-                    disabled={page >= displayedData.totalPages}
+                    disabled={page >= channelsData.totalPages}
                     onClick={() => {
-                      setPage((p) => Math.min(displayedData.totalPages, p + 1));
+                      setPage((p) => Math.min(channelsData.totalPages, p + 1));
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#11151C] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
@@ -1014,7 +1084,7 @@ export default function App() {
 
           {/* Quiet Footer */}
           <footer className="pt-6 pb-4 border-t border-white/[0.06] flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <p>تلفاز العالم — دليل القنوات التلفزيونية المجانية واشتراكات IPTV</p>
+            <p>تلفاز العالم — القنوات التلفزيونية والأفلام المجانية المفتوحة على الإنترنت</p>
             {meta && (
               <p className="font-mono tabular-nums">
                 {meta.totalChannels.toLocaleString('en-US')} قناة · {meta.totalStreams.toLocaleString('en-US')} مصدر بث
@@ -1023,13 +1093,6 @@ export default function App() {
           </footer>
         </main>
       </div>
-
-      {/* Add IPTV Account Modal */}
-      <IptvAccountModal
-        isOpen={isIptvModalOpen}
-        onClose={() => setIsIptvModalOpen(false)}
-        onAccountAdded={handleAccountAdded}
-      />
     </div>
   );
 }
