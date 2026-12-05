@@ -29,8 +29,8 @@ export function MovieCard({ movie, isActive, isLoadingStream, onSelect }: MovieC
           : 'bg-[#0E1821] border-sky-500/25 hover:border-sky-400/60 hover:bg-[#13202B]'
       }`}
     >
-      {/* Poster 4:3 */}
-      <div className="relative aspect-[4/3] w-full bg-[#090D13] overflow-hidden border-b border-white/[0.06]">
+      {/* Poster 16:9 YouTube */}
+      <div className="relative aspect-video w-full bg-[#090D13] overflow-hidden border-b border-white/[0.06]">
         {!imgFailed ? (
           <img
             src={movie.poster}
@@ -48,11 +48,13 @@ export function MovieCard({ movie, isActive, isLoadingStream, onSelect }: MovieC
             </span>
           </div>
         )}
-        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent opacity-80" />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-85" />
         <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between text-[11px] text-slate-200">
           <span className="font-medium text-sky-300">{movie.genre}</span>
-          {movie.year && (
-            <span className="font-mono tabular-nums text-slate-200">{movie.year}</span>
+          {(movie.durationText || movie.year) && (
+            <span className="font-mono tabular-nums text-slate-100">
+              {movie.durationText || movie.year}
+            </span>
           )}
         </div>
       </div>
@@ -62,22 +64,27 @@ export function MovieCard({ movie, isActive, isLoadingStream, onSelect }: MovieC
         <div className="space-y-1">
           <h3
             dir="auto"
-            className="font-display text-sm font-semibold text-white line-clamp-1 group-hover:text-sky-300 transition-colors"
+            className="font-display text-sm font-semibold text-white line-clamp-2 leading-snug group-hover:text-sky-300 transition-colors"
           >
             {movie.title}
           </h3>
-          {movie.description ? (
+          {movie.channelName ? (
+            <p dir="auto" className="text-xs text-slate-400 truncate">
+              {movie.channelName}
+              {movie.year ? ` · ${movie.year}` : ''}
+            </p>
+          ) : movie.description ? (
             <p dir="auto" className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
               {movie.description}
             </p>
           ) : (
-            <p className="text-xs text-slate-500">فيلم مجاني متاح للمشاهدة المباشرة</p>
+            <p className="text-xs text-slate-500">فيلم كامل متاح على يوتيوب</p>
           )}
         </div>
 
         <div className="flex items-center justify-between pt-2 border-t border-white/[0.06] text-[11px] text-slate-400">
           <span className="font-mono tabular-nums">
-            {movie.downloads > 0 ? `${movie.downloads.toLocaleString('en-US')} مشاهدة` : 'فيلم كامل'}
+            {movie.downloads > 0 ? `${movie.downloads.toLocaleString('en-US')} مشاهدة` : 'يوتيوب'}
           </span>
           <span className="inline-flex items-center gap-1 font-medium text-sky-300 group-hover:text-sky-200">
             <Play className="w-3 h-3" />

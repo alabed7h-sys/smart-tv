@@ -415,7 +415,7 @@ export default function App() {
   const activeSectionTitle = useMemo(() => {
     if (activeTab === 'movies') {
       const foundGenre = MOVIE_GENRES.find((g) => g.id === selectedMovieGenre);
-      return foundGenre ? foundGenre.label : 'أفلام مجانية على الإنترنت';
+      return foundGenre ? foundGenre.label : 'أفلام يوتيوب';
     }
     if (showRecentOnly) return 'المشاهدة مؤخراً';
     if (activeTab === 'favorites') return 'القنوات المفضلة';
@@ -474,7 +474,7 @@ export default function App() {
                 : 'text-slate-400 border-transparent hover:text-white'
             }`}
           >
-            أفلام مجانية
+            أفلام يوتيوب
           </button>
           <button
             type="button"
@@ -550,7 +550,7 @@ export default function App() {
               [
                 ['all', 'جميع القنوات'],
                 ['arab', 'الدول العربية'],
-                ['movies', 'أفلام مجانية'],
+                ['movies', 'أفلام يوتيوب'],
                 ['favorites', 'المفضلة'],
               ] as const
             ).map(([tabId, label]) => (
@@ -598,7 +598,7 @@ export default function App() {
                   ) : (
                     <Globe2 className="w-3.5 h-3.5 text-amber-400" />
                   )}
-                  <span>{activeTab === 'movies' ? 'أقسام الأفلام' : 'اختر الدولة'}</span>
+                  <span>{activeTab === 'movies' ? 'أقسام أفلام يوتيوب' : 'اختر الدولة'}</span>
                 </button>
 
                 <div>
@@ -608,8 +608,8 @@ export default function App() {
                   <p className="text-xs text-slate-400 tabular-nums mt-0.5">
                     {activeTab === 'movies'
                       ? moviesLoading
-                        ? 'جاري تحميل الأفلام المجانية...'
-                        : `${moviesData.total.toLocaleString('en-US')} فيلم مجاني متاح`
+                        ? 'جاري تحميل أفلام يوتيوب...'
+                        : `${moviesData.total.toLocaleString('en-US')} فيلم يوتيوب متاح`
                       : channelsLoading
                         ? 'جاري تحميل القنوات...'
                         : `${channelsData.total.toLocaleString('en-US')} قناة متاحة`}
@@ -630,7 +630,7 @@ export default function App() {
                     onChange={(e) => setSearchInput(e.target.value)}
                     placeholder={
                       activeTab === 'movies'
-                        ? 'ابحث عن فيلم مجاني...'
+                        ? 'ابحث عن فيلم على يوتيوب...'
                         : 'ابحث باسم القناة أو الدولة...'
                     }
                     className="w-full bg-[#11151C] border border-white/[0.09] rounded-lg pr-9 pl-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60"
@@ -850,7 +850,7 @@ export default function App() {
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h3 className="font-display text-sm font-semibold text-rose-200">
-                  تعذر جلب الأفلام المجانية
+                  تعذر جلب أفلام يوتيوب
                 </h3>
                 <p className="text-xs text-rose-300/80 mt-1">{moviesError}</p>
               </div>
@@ -896,9 +896,9 @@ export default function App() {
                 {Array.from({ length: 8 }).map((_, idx) => (
                   <div
                     key={idx}
-                    className="h-[290px] rounded-xl bg-[#0E1821] border border-sky-500/20 animate-pulse overflow-hidden"
+                    className="h-[268px] rounded-xl bg-[#0E1821] border border-sky-500/20 animate-pulse overflow-hidden"
                   >
-                    <div className="aspect-[4/3] bg-white/[0.05]" />
+                    <div className="aspect-video bg-white/[0.05]" />
                     <div className="p-3.5 space-y-2">
                       <div className="h-4 w-3/4 rounded bg-white/[0.06]" />
                       <div className="h-3 w-full rounded bg-white/[0.04]" />
@@ -1084,7 +1084,7 @@ export default function App() {
 
           {/* Quiet Footer */}
           <footer className="pt-6 pb-4 border-t border-white/[0.06] flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <p>تلفاز العالم — القنوات التلفزيونية والأفلام المجانية المفتوحة على الإنترنت</p>
+            <p>تلفاز العالم — القنوات التلفزيونية المجانية وأفلام يوتيوب حول العالم</p>
             {meta && (
               <p className="font-mono tabular-nums">
                 {meta.totalChannels.toLocaleString('en-US')} قناة · {meta.totalStreams.toLocaleString('en-US')} مصدر بث

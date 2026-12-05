@@ -6,14 +6,11 @@ export interface MovieGenreItem {
 }
 
 export const MOVIE_GENRES: MovieGenreItem[] = [
-  { id: 'all', label: 'جميع الأفلام المجانية' },
-  { id: 'action', label: 'أكشن ومغامرات' },
-  { id: 'comedy', label: 'كوميديا' },
-  { id: 'drama', label: 'دراما وكلاسيك' },
-  { id: 'scifi', label: 'خيال علمي ورعب' },
-  { id: 'animation', label: 'رسوم متحركة' },
-  { id: 'noir', label: 'تشويق ونوار' },
-  { id: 'documentary', label: 'أفلام وثائقية' },
+  { id: 'all', label: 'جميع أفلام يوتيوب' },
+  { id: 'arabic', label: 'أفلام عربية' },
+  { id: 'american', label: 'أفلام أمريكية' },
+  { id: 'french', label: 'أفلام فرنسية' },
+  { id: 'italian', label: 'أفلام إيطالية' },
 ];
 
 interface MovieGenreSidebarProps {
@@ -42,7 +39,7 @@ export function MovieGenreSidebar({
         <div className="flex items-center gap-2 min-w-0">
           <Film className="w-4 h-4 text-sky-400 shrink-0" />
           <h2 className="font-display text-sm font-semibold text-white truncate">
-            أقسام الأفلام المجانية
+            أقسام أفلام يوتيوب
           </h2>
         </div>
         <button
@@ -59,7 +56,7 @@ export function MovieGenreSidebar({
         <span className="font-mono tabular-nums text-sky-300">
           {totalMovies.toLocaleString('en-US')}
         </span>{' '}
-        فيلم مجاني متاح للعرض على الإنترنت
+        فيلم يوتيوب متاح للمشاهدة
       </div>
 
       <div className="flex-1 overflow-y-auto p-2 space-y-1">

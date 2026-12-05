@@ -65,6 +65,8 @@ export interface FreeMovie {
   genre: string;
   poster: string;
   downloads: number;
+  durationText?: string | null;
+  channelName?: string | null;
 }
 
 export interface MoviesResponse {

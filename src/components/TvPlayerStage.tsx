@@ -41,14 +41,8 @@ type PlaybackState = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
 const STANDBY_IMAGE = '/src/assets/images/broadcast_standby_stage_1796499004806.jpg';
 
-function formatTime(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
-  const total = Math.floor(seconds);
-  const hrs = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+function isYoutubeEmbedUrl(url: string): boolean {
+  return url.startsWith('https://www.youtube.com/embed/');
 }
 
 export function TvPlayerStage({
@@ -74,10 +68,6 @@ export function TvPlayerStage({
   const [volume, setVolume] = useState(0.85);
   const [retrySeed, setRetrySeed] = useState(0);
 
-  // Movie seek timeline state
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-
   // Reset stream index & proxy mode when channel changes
   useEffect(() => {
     setStreamIndex(0);
@@ -91,20 +81,19 @@ export function TvPlayerStage({
     }
   }, [channel?.id]);
 
-  // Reset timeline when movie changes
-  useEffect(() => {
-    setCurrentTime(0);
-    setDuration(activeMovie?.stream.durationSeconds || 0);
-  }, [activeMovie?.movie.id]);
-
   const activeStream = channel ? channel.streams[streamIndex] || channel.streams[0] : null;
   const isMovieMode = Boolean(activeMovie);
+  const isYoutubeMovie = Boolean(activeMovie && isYoutubeEmbedUrl(activeMovie.stream.streamUrl));
   const hasMedia = Boolean(activeMovie || (channel && activeStream));
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !hasMedia) {
-      setPlaybackState('idle');
+    if (!video || !hasMedia || isYoutubeMovie) {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      setPlaybackState(isYoutubeMovie ? 'playing' : 'idle');
       return;
     }
 
@@ -133,52 +122,10 @@ export function TvPlayerStage({
     const handlePause = () => {
       if (!cancelled && !video.ended) setPlaybackState('paused');
     };
-    const handleTimeUpdate = () => {
-      if (!cancelled) {
-        setCurrentTime(video.currentTime);
-        if (Number.isFinite(video.duration) && video.duration > 0) {
-          setDuration(video.duration);
-        }
-      }
-    };
 
     video.addEventListener('playing', handlePlaying);
     video.addEventListener('waiting', handleWaiting);
     video.addEventListener('pause', handlePause);
-    video.addEventListener('timeupdate', handleTimeUpdate);
-
-    // On-Demand Movie MP4 Playback
-    if (activeMovie) {
-      video.src = activeMovie.stream.streamUrl;
-      video.volume = volume;
-      video.muted = isMuted;
-      const onMovieError = () => {
-        if (!cancelled) {
-          setPlaybackState('error');
-          setErrorMessage('تعذر تحميل ملف الفيلم من المصدر.');
-        }
-      };
-      video.addEventListener('error', onMovieError, { once: true });
-      video.play().catch(() => {
-        if (!cancelled) {
-          video.muted = true;
-          setIsMuted(true);
-          video.play().catch(() => {
-            if (!cancelled) setPlaybackState('paused');
-          });
-        }
-      });
-
-      return () => {
-        cancelled = true;
-        video.removeEventListener('playing', handlePlaying);
-        video.removeEventListener('waiting', handleWaiting);
-        video.removeEventListener('pause', handlePause);
-        video.removeEventListener('timeupdate', handleTimeUpdate);
-        video.removeAttribute('src');
-        video.load();
-      };
-    }
 
     // Live TV Stream Playback
     if (!channel || !activeStream) return;
@@ -244,9 +191,11 @@ export function TvPlayerStage({
         });
       });
 
+      let mediaRecoverAttempts = 0;
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (cancelled || !data.fatal) return;
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoverAttempts < 2) {
+          mediaRecoverAttempts++;
           hls.recoverMediaError();
           return;
         }
@@ -274,12 +223,11 @@ export function TvPlayerStage({
       video.removeEventListener('playing', handlePlaying);
       video.removeEventListener('waiting', handleWaiting);
       video.removeEventListener('pause', handlePause);
-      video.removeEventListener('timeupdate', handleTimeUpdate);
       cleanupHls();
       video.removeAttribute('src');
       video.load();
     };
-  }, [channel?.id, activeStream?.id, activeMovie?.movie.id, activeMovie?.stream.streamUrl, useProxy, retrySeed]);
+  }, [channel?.id, activeStream?.id, isYoutubeMovie, useProxy, retrySeed]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -309,13 +257,6 @@ export function TvPlayerStage({
         setIsMuted(false);
       }
     }
-  };
-
-  const handleSeek = (nextTime: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.currentTime = nextTime;
-    setCurrentTime(nextTime);
   };
 
   const toggleFullscreen = () => {
@@ -367,13 +308,13 @@ export function TvPlayerStage({
             <div className="absolute inset-0 flex flex-col justify-end p-6 sm:p-8 lg:p-10">
               <div className="max-w-xl space-y-3">
                 <p className="text-xs font-medium text-amber-400">
-                  دليل القنوات والأفلام المجانية حول العالم
+                  دليل القنوات وأفلام يوتيوب حول العالم
                 </p>
                 <h1 className="font-display text-2xl sm:text-3xl font-bold text-white leading-snug text-balance">
-                  اختر أي قناة أو فيلم مجاني لبدء المشاهدة المباشرة
+                  اختر أي قناة أو فيلم يوتيوب لبدء المشاهدة المباشرة
                 </h1>
                 <p className="text-sm text-slate-300 leading-relaxed">
-                  تصفح آلاف القنوات المجانية مصنفة حسب الدولة والتصنيف، أو شاهد الأفلام المجانية المعروضة على الإنترنت.
+                  تصفح آلاف القنوات المجانية مصنفة حسب الدولة والتصنيف، أو شاهد أفلام يوتيوب العربية والأمريكية والفرنسية والإيطالية الكاملة.
                 </p>
                 <div className="pt-2">
                   <button
@@ -388,6 +329,15 @@ export function TvPlayerStage({
               </div>
             </div>
           </div>
+        ) : isYoutubeMovie && activeMovie ? (
+          <iframe
+            key={activeMovie.movie.id}
+            src={activeMovie.stream.streamUrl}
+            title={activeMovie.movie.title}
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            allowFullScreen
+            className="h-full w-full border-0 bg-black"
+          />
         ) : (
           <>
             <video
@@ -476,28 +426,6 @@ export function TvPlayerStage({
         )}
       </div>
 
-      {/* Movie Timeline Seek Bar */}
-      {activeMovie && (
-        <div className="border-t border-white/[0.08] px-4 py-2 sm:px-5 flex items-center gap-3 bg-[#0C0F14]">
-          <span className="font-mono tabular-nums text-[11px] text-slate-400 w-14 text-left shrink-0">
-            {formatTime(currentTime)}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={duration > 0 ? duration : 100}
-            step={1}
-            value={Math.min(currentTime, duration || 100)}
-            onChange={(e) => handleSeek(Number(e.target.value))}
-            aria-label="شريط تقديم الفيلم"
-            className="flex-1 accent-sky-400 cursor-pointer"
-          />
-          <span className="font-mono tabular-nums text-[11px] text-slate-400 w-14 text-right shrink-0">
-            {formatTime(duration)}
-          </span>
-        </div>
-      )}
-
       {/* Player Telemetry & Controls Bar */}
       {hasMedia && (
         <div className="border-t border-white/[0.08] px-4 py-3.5 sm:px-5 flex flex-col gap-3">
@@ -514,18 +442,24 @@ export function TvPlayerStage({
                   </h2>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
                     <span className="text-sky-400 font-medium">{activeMovie.movie.genre}</span>
+                    {activeMovie.movie.durationText && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-slate-300">
+                          {activeMovie.movie.durationText}
+                        </span>
+                      </>
+                    )}
+                    {activeMovie.movie.channelName && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{activeMovie.movie.channelName}</span>
+                      </>
+                    )}
                     {activeMovie.movie.year && (
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{activeMovie.movie.year}</span>
-                      </>
-                    )}
-                    {activeMovie.stream.quality && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums text-sky-300">
-                          {activeMovie.stream.quality}
-                        </span>
                       </>
                     )}
                   </div>
@@ -589,6 +523,27 @@ export function TvPlayerStage({
             ) : null}
 
             {/* Playback & Zapping Controls */}
+            {isYoutubeMovie && activeMovie ? (
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={onRandomChannel}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                  <span>فيلم عشوائي</span>
+                </button>
+                <a
+                  href={`https://www.youtube.com/watch?v=${encodeURIComponent(activeMovie.movie.id)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>مشاهدة على يوتيوب</span>
+                </a>
+              </div>
+            ) : (
             <div className="flex items-center gap-2 shrink-0 flex-wrap">
               <button
                 type="button"
@@ -688,6 +643,7 @@ export function TvPlayerStage({
                 <Maximize className="w-4 h-4" />
               </button>
             </div>
+            )}
           </div>
 
           {/* Multi-source switcher when a channel has multiple streams */}

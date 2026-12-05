@@ -1096,187 +1096,386 @@ async function startServer() {
     }
   });
 
-  // Free Public-Domain Movies via Internet Archive
-  const moviesCache = new Map<string, { data: MoviesResponse; at: number }>();
-  const MOVIES_CACHE_TTL = 60 * 60 * 1000;
-  const GENRE_QUERIES: Record<string, { query: string; labelAr: string }> = {
-    all: { query: 'collection:feature_films AND mediatype:movies', labelAr: 'أفلام عامة' },
-    action: {
-      query: 'collection:feature_films AND mediatype:movies AND (subject:action OR subject:adventure)',
-      labelAr: 'أكشن ومغامرات',
+  // YouTube Full-Length Movies (Arabic, American, French, Italian)
+  type YoutubeMovieLang = 'arabic' | 'american' | 'french' | 'italian';
+  interface YoutubeCategoryConfig {
+    labelAr: string;
+    acceptLanguage: string;
+    searchSuffix: string;
+    queries: string[];
+  }
+
+  const YOUTUBE_MOVIE_CONFIG: Record<YoutubeMovieLang, YoutubeCategoryConfig> = {
+    arabic: {
+      labelAr: 'أفلام عربية',
+      acceptLanguage: 'ar,en;q=0.7',
+      searchSuffix: 'فيلم عربي كامل',
+      queries: [
+        'فيلم عربي كامل بدون حذف',
+        'فيلم مصري كامل جودة عالية',
+        'افلام عربية كلاسيكية كاملة',
+      ],
     },
-    comedy: {
-      query: '(collection:comedy_films OR (collection:feature_films AND subject:comedy)) AND mediatype:movies',
-      labelAr: 'كوميديا',
+    american: {
+      labelAr: 'أفلام أمريكية',
+      acceptLanguage: 'en-US,en;q=0.9',
+      searchSuffix: 'full movie english',
+      queries: [
+        'full movie english free hollywood action',
+        'classic american movie full length free',
+        'comedy thriller full movie english free',
+      ],
     },
-    drama: {
-      query: 'collection:feature_films AND mediatype:movies AND subject:drama',
-      labelAr: 'دراما وكلاسيك',
+    french: {
+      labelAr: 'أفلام فرنسية',
+      acceptLanguage: 'fr-FR,fr;q=0.9,en;q=0.7',
+      searchSuffix: 'film complet en francais',
+      queries: [
+        'film complet en francais',
+        'cinema francais film complet',
+        'comedie francaise film complet gratuit',
+      ],
     },
-    scifi: {
-      query: '(collection:sci-fi_horror OR (collection:feature_films AND (subject:"science fiction" OR subject:horror))) AND mediatype:movies',
-      labelAr: 'خيال علمي ورعب',
-    },
-    animation: {
-      query: 'collection:animationandcartoons AND mediatype:movies',
-      labelAr: 'رسوم متحركة',
-    },
-    noir: {
-      query: 'collection:film_noir AND mediatype:movies',
-      labelAr: 'تشويق ونوار',
-    },
-    documentary: {
-      query: 'collection:feature_films AND mediatype:movies AND subject:documentary',
-      labelAr: 'وثائقية',
+    italian: {
+      labelAr: 'أفلام إيطالية',
+      acceptLanguage: 'it-IT,it;q=0.9,en;q=0.7',
+      searchSuffix: 'film completo in italiano',
+      queries: [
+        'film completo in italiano',
+        'cinema italiano film completo gratis',
+        'commedia italiana film completo',
+      ],
     },
   };
 
+  const YOUTUBE_BROWSER_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
+  const MOVIES_CACHE_TTL = 2 * 60 * 60 * 1000;
+  const youtubeCategoryCache = new Map<string, { items: FreeMovie[]; at: number }>();
+  const youtubeInflight = new Map<string, Promise<FreeMovie[]>>();
+  const youtubeEmbedCache = new Map<string, { ok: boolean; at: number }>();
+
+  function parseYoutubeDurationSeconds(lengthText: string): number {
+    const parts = lengthText
+      .trim()
+      .split(':')
+      .map((p) => Number(p));
+    if (parts.some((n) => Number.isNaN(n) || n < 0)) return 0;
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return 0;
+  }
+
+  function parseYoutubeViews(viewText: string): number {
+    if (!viewText) return 0;
+    const cleaned = viewText.replace(/,/g, '').trim();
+    const m = cleaned.match(/(\d+(?:\.\d+)?)\s*([KMB])?/i);
+    if (!m) return 0;
+    const num = Number(m[1]);
+    if (Number.isNaN(num)) return 0;
+    const unit = (m[2] || '').toUpperCase();
+    if (unit === 'B') return Math.round(num * 1_000_000_000);
+    if (unit === 'M') return Math.round(num * 1_000_000);
+    if (unit === 'K') return Math.round(num * 1_000);
+    return Math.round(num);
+  }
+
+  function extractMovieYear(title: string): string | null {
+    const m = title.match(/\b(19[3-9]\d|20[0-2]\d)\b/);
+    return m ? m[1] : null;
+  }
+
+  const NON_MOVIE_TITLE_PATTERN =
+    /\b(trailer|teaser|making of|behind the scenes|reaction|review|gameplay|podcast|livestream|live stream|marathon|compilation)\b|(اعلان|إعلان|برومو|مراجعة|ملخص|بث مباشر)/i;
+
+  async function verifyYoutubeEmbeddable(videoId: string): Promise<boolean> {
+    const cached = youtubeEmbedCache.get(videoId);
+    if (cached && Date.now() - cached.at < MOVIES_CACHE_TTL) {
+      return cached.ok;
+    }
+    let ok = false;
+    try {
+      const res = await fetch(`https://www.youtube.com/embed/${encodeURIComponent(videoId)}`, {
+        signal: AbortSignal.timeout(4500),
+        headers: { 'User-Agent': YOUTUBE_BROWSER_UA },
+      });
+      if (res.ok) {
+        const html = await res.text();
+        const blocked =
+          /UNPLAYABLE|Playback on other websites has been disabled|Video unavailable|LOGIN_REQUIRED|EMBEDDING_DISABLED|PRIVATE_VIDEO|This video is not available/i.test(
+            html,
+          );
+        ok = !blocked && /ytcfg\.set|"status":"OK"/i.test(html);
+      }
+    } catch {
+      ok = false;
+    }
+    youtubeEmbedCache.set(videoId, { ok, at: Date.now() });
+    return ok;
+  }
+
+  async function searchYoutubeRawMovies(
+    query: string,
+    acceptLanguage: string,
+    genreLabelAr: string,
+  ): Promise<FreeMovie[]> {
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(9000),
+      headers: {
+        'User-Agent': YOUTUBE_BROWSER_UA,
+        'Accept-Language': acceptLanguage,
+      },
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/);
+    if (!match) return [];
+
+    const data = JSON.parse(match[1]) as {
+      contents?: {
+        twoColumnSearchResultsRenderer?: {
+          primaryContents?: {
+            sectionListRenderer?: {
+              contents?: Array<{
+                itemSectionRenderer?: {
+                  contents?: Array<{
+                    videoRenderer?: {
+                      videoId?: string;
+                      title?: { runs?: Array<{ text?: string }> };
+                      lengthText?: { simpleText?: string };
+                      viewCountText?: { simpleText?: string };
+                      ownerText?: { runs?: Array<{ text?: string }> };
+                      detailedMetadataSnippets?: Array<{
+                        snippetText?: { runs?: Array<{ text?: string }> };
+                      }>;
+                    };
+                  }>;
+                };
+              }>;
+            };
+          };
+        };
+      };
+    };
+
+    const sections =
+      data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+    const results: FreeMovie[] = [];
+
+    for (const sec of sections) {
+      for (const item of sec.itemSectionRenderer?.contents || []) {
+        const v = item.videoRenderer;
+        if (!v?.videoId || !/^[A-Za-z0-9_-]{11}$/.test(v.videoId)) continue;
+        const title = (v.title?.runs || []).map((r) => r.text || '').join('').trim();
+        if (!title) continue;
+        if (ADULT_PATTERN.test(title) || NON_MOVIE_TITLE_PATTERN.test(title)) continue;
+
+        const durationText = v.lengthText?.simpleText?.trim() || '';
+        const durationSeconds = parseYoutubeDurationSeconds(durationText);
+        // Full-length movies only (40 minutes to 4 hours)
+        if (durationSeconds < 2400 || durationSeconds > 14400) continue;
+
+        const channelName = v.ownerText?.runs?.[0]?.text?.trim() || null;
+        const viewText = v.viewCountText?.simpleText || '';
+        const snippet = (v.detailedMetadataSnippets?.[0]?.snippetText?.runs || [])
+          .map((r) => r.text || '')
+          .join('')
+          .trim()
+          .slice(0, 200);
+
+        results.push({
+          id: v.videoId,
+          title,
+          year: extractMovieYear(title),
+          description: snippet || null,
+          genre: genreLabelAr,
+          poster: `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`,
+          downloads: parseYoutubeViews(viewText),
+          durationText: durationText || null,
+          channelName,
+        });
+      }
+    }
+
+    return results;
+  }
+
+  async function loadYoutubeCategoryMovies(lang: YoutubeMovieLang): Promise<FreeMovie[]> {
+    const existing = youtubeCategoryCache.get(lang);
+    if (existing && Date.now() - existing.at < MOVIES_CACHE_TTL) {
+      return existing.items;
+    }
+
+    const inflight = youtubeInflight.get(lang);
+    if (inflight) return inflight;
+
+    const task = (async (): Promise<FreeMovie[]> => {
+      const cfg = YOUTUBE_MOVIE_CONFIG[lang];
+      const batches = await Promise.all(
+        cfg.queries.map((q) =>
+          searchYoutubeRawMovies(q, cfg.acceptLanguage, cfg.labelAr).catch(() => []),
+        ),
+      );
+
+      const dedup = new Map<string, FreeMovie>();
+      for (const list of batches) {
+        for (const m of list) {
+          if (!dedup.has(m.id)) {
+            dedup.set(m.id, m);
+          }
+        }
+      }
+
+      const candidates = [...dedup.values()].slice(0, 36);
+      // Verify embeddability in small concurrent batches so every movie plays inside the player
+      const verified: FreeMovie[] = [];
+      for (let i = 0; i < candidates.length; i += 12) {
+        const chunk = candidates.slice(i, i + 12);
+        const flags = await Promise.all(chunk.map((m) => verifyYoutubeEmbeddable(m.id)));
+        for (let j = 0; j < chunk.length; j++) {
+          if (flags[j]) verified.push(chunk[j]);
+        }
+      }
+
+      if (verified.length > 0) {
+        youtubeCategoryCache.set(lang, { items: verified, at: Date.now() });
+      }
+      return verified;
+    })().finally(() => {
+      youtubeInflight.delete(lang);
+    });
+
+    youtubeInflight.set(lang, task);
+    return task;
+  }
+
+  // Pre-warm YouTube movies gently in background after server start
+  setTimeout(() => {
+    const langs: YoutubeMovieLang[] = ['arabic', 'american', 'french', 'italian'];
+    Promise.all(langs.map((l) => loadYoutubeCategoryMovies(l).catch(() => []))).catch(() => {});
+  }, 2500);
+
   app.get('/api/movies', async (req: Request, res: Response) => {
     try {
-      const genre = typeof req.query.genre === 'string' && GENRE_QUERIES[req.query.genre] ? req.query.genre : 'all';
+      const genreRaw = typeof req.query.genre === 'string' ? req.query.genre.trim().toLowerCase() : 'all';
+      const genre: 'all' | YoutubeMovieLang =
+        genreRaw === 'arabic' || genreRaw === 'american' || genreRaw === 'french' || genreRaw === 'italian'
+          ? genreRaw
+          : 'all';
       const qRaw = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
       const pageRaw = Number(req.query.page || 1);
       const limitRaw = Number(req.query.limit || 24);
       const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1;
       const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.floor(limitRaw), 1), 48) : 24;
 
-      const cacheKey = `${genre}:${qRaw.toLowerCase()}:${page}:${limit}`;
-      const cached = moviesCache.get(cacheKey);
-      if (cached && Date.now() - cached.at < MOVIES_CACHE_TTL) {
-        res.json(cached.data);
-        return;
+      let pool: FreeMovie[] = [];
+
+      if (genre === 'all') {
+        const [ar, us, fr, it] = await Promise.all([
+          loadYoutubeCategoryMovies('arabic'),
+          loadYoutubeCategoryMovies('american'),
+          loadYoutubeCategoryMovies('french'),
+          loadYoutubeCategoryMovies('italian'),
+        ]);
+        const lists = [ar, us, fr, it];
+        const maxLen = Math.max(...lists.map((l) => l.length), 0);
+        const seen = new Set<string>();
+        for (let idx = 0; idx < maxLen; idx++) {
+          for (const list of lists) {
+            const item = list[idx];
+            if (item && !seen.has(item.id)) {
+              seen.add(item.id);
+              pool.push(item);
+            }
+          }
+        }
+      } else {
+        pool = await loadYoutubeCategoryMovies(genre);
       }
 
-      const genreInfo = GENRE_QUERIES[genre];
-      const safeSearch = qRaw.replace(/[^\p{L}\p{N}\s-]/gu, ' ').trim();
-      let queryStr = `(${genreInfo.query}) AND -subject:exploitation AND -title:sex`;
-      if (safeSearch) {
-        queryStr += ` AND (${safeSearch})`;
+      if (qRaw) {
+        const lowerQ = qRaw.toLowerCase();
+        const filteredLocal = pool.filter(
+          (m) =>
+            m.title.toLowerCase().includes(lowerQ) ||
+            (m.channelName && m.channelName.toLowerCase().includes(lowerQ)) ||
+            m.genre.toLowerCase().includes(lowerQ),
+        );
+
+        if (filteredLocal.length >= 6) {
+          pool = filteredLocal;
+        } else {
+          const targetLang: YoutubeMovieLang = genre === 'all' ? 'arabic' : genre;
+          const cfg = YOUTUBE_MOVIE_CONFIG[targetLang];
+          const liveMatches = await searchYoutubeRawMovies(
+            `${qRaw} ${cfg.searchSuffix}`,
+            cfg.acceptLanguage,
+            genre === 'all' ? 'أفلام يوتيوب' : cfg.labelAr,
+          );
+          const verifiedLive: FreeMovie[] = [];
+          const checks = await Promise.all(
+            liveMatches.slice(0, 16).map((m) => verifyYoutubeEmbeddable(m.id)),
+          );
+          for (let i = 0; i < checks.length; i++) {
+            if (checks[i]) verifiedLive.push(liveMatches[i]);
+          }
+          const combinedMap = new Map<string, FreeMovie>();
+          for (const m of [...filteredLocal, ...verifiedLive]) {
+            if (!combinedMap.has(m.id)) combinedMap.set(m.id, m);
+          }
+          pool = [...combinedMap.values()];
+        }
       }
 
-      const params = new URLSearchParams();
-      params.set('q', queryStr);
-      params.append('fl[]', 'identifier');
-      params.append('fl[]', 'title');
-      params.append('fl[]', 'year');
-      params.append('fl[]', 'description');
-      params.append('fl[]', 'downloads');
-      params.append('sort[]', 'downloads desc');
-      params.set('rows', String(limit));
-      params.set('page', String(page));
-      params.set('output', 'json');
-
-      const upstream = await fetch(`https://archive.org/advancedsearch.php?${params.toString()}`, {
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!upstream.ok) {
-        res.status(502).json({ error: 'تعذر جلب قائمة الأفلام المجانية حالياً.' });
-        return;
-      }
-
-      const json = (await upstream.json()) as {
-        response?: {
-          numFound?: number;
-          docs?: Array<{
-            identifier?: string;
-            title?: string | string[];
-            year?: string | number;
-            description?: string | string[];
-            downloads?: number;
-          }>;
-        };
-      };
-
-      const numFound = json.response?.numFound || 0;
-      const docs = json.response?.docs || [];
-      const items: FreeMovie[] = docs
-        .filter((d) => typeof d.identifier === 'string' && /^[A-Za-z0-9._-]+$/.test(d.identifier))
-        .map((d) => {
-          const id = d.identifier as string;
-          const title = Array.isArray(d.title) ? d.title[0] : d.title || id;
-          const descRaw = Array.isArray(d.description) ? d.description[0] : d.description || null;
-          const cleanDesc = descRaw ? descRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220) : null;
-          return {
-            id,
-            title,
-            year: d.year ? String(d.year) : null,
-            description: cleanDesc,
-            genre: genreInfo.labelAr,
-            poster: `https://archive.org/services/img/${encodeURIComponent(id)}`,
-            downloads: typeof d.downloads === 'number' ? d.downloads : 0,
-          };
-        });
+      const total = pool.length;
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const safePage = Math.min(page, totalPages);
+      const start = (safePage - 1) * limit;
+      const items = pool.slice(start, start + limit);
 
       const payload: MoviesResponse = {
         items,
-        total: numFound,
-        page,
-        totalPages: Math.max(1, Math.ceil(numFound / limit)),
+        total,
+        page: safePage,
+        totalPages,
       };
-      moviesCache.set(cacheKey, { data: payload, at: Date.now() });
       res.json(payload);
     } catch (err) {
-      console.error('Error fetching free movies:', err instanceof Error ? err.message : err);
-      res.status(502).json({ error: 'تعذر تحميل الأفلام المجانية.' });
+      console.error('Error fetching YouTube movies:', err instanceof Error ? err.message : err);
+      res.status(502).json({ error: 'تعذر تحميل أفلام يوتيوب حالياً.' });
     }
   });
 
   app.get('/api/movies/:id/stream', async (req: Request, res: Response) => {
     try {
       const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
-      if (!/^[A-Za-z0-9._-]{1,120}$/.test(id)) {
-        res.status(400).json({ error: 'معرف الفيلم غير صالح.' });
+      if (!/^[A-Za-z0-9_-]{11}$/.test(id)) {
+        res.status(400).json({ error: 'معرف فيلم يوتيوب غير صالح.' });
         return;
       }
 
-      const metaRes = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}`, {
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!metaRes.ok) {
-        res.status(404).json({ error: 'تعذر العثور على ملف الفيلم.' });
+      const embeddable = await verifyYoutubeEmbeddable(id);
+      if (!embeddable) {
+        // Remove unplayable entry from category caches
+        for (const [k, entry] of youtubeCategoryCache.entries()) {
+          entry.items = entry.items.filter((m) => m.id !== id);
+          youtubeCategoryCache.set(k, entry);
+        }
+        res.status(404).json({ error: 'هذا الفيلم غير متاح للتشغيل المدمج حالياً على يوتيوب.' });
         return;
       }
-
-      const meta = (await metaRes.json()) as {
-        files?: Array<{ name?: string; format?: string; length?: string }>;
-      };
-
-      const files = Array.isArray(meta.files) ? meta.files : [];
-      const mp4Files = files.filter(
-        (f) => typeof f.name === 'string' && /\.(mp4|webm|ogv)$/i.test(f.name) && !f.name.startsWith('__'),
-      );
-
-      if (mp4Files.length === 0) {
-        res.status(404).json({ error: 'لا يتوفر رابط تشغيل مباشر متوافق مع المتصفح لهذا الفيلم.' });
-        return;
-      }
-
-      // Prefer standard h.264 / MPEG4 mp4 over low-res 512kb if available
-      mp4Files.sort((a, b) => {
-        const aScore = (a.name?.endsWith('.mp4') ? 10 : 0) + (a.name?.includes('512kb') ? -3 : 3) + ((a.format || '').toLowerCase().includes('h.264') ? 5 : 0);
-        const bScore = (b.name?.endsWith('.mp4') ? 10 : 0) + (b.name?.includes('512kb') ? -3 : 3) + ((b.format || '').toLowerCase().includes('h.264') ? 5 : 0);
-        return bScore - aScore;
-      });
-
-      const chosen = mp4Files[0];
-      const fileName = chosen.name as string;
-      const encodedPath = fileName
-        .split('/')
-        .map((seg) => encodeURIComponent(seg))
-        .join('/');
-      const streamUrl = `https://archive.org/download/${encodeURIComponent(id)}/${encodedPath}`;
-      const durationSeconds = chosen.length && !Number.isNaN(Number(chosen.length)) ? Number(chosen.length) : null;
 
       const info: MovieStreamInfo = {
         id,
-        streamUrl,
-        durationSeconds,
-        quality: chosen.name?.includes('512kb') ? 'SD' : 'HD MP4',
+        streamUrl: `https://www.youtube.com/embed/${encodeURIComponent(id)}?autoplay=1&rel=0`,
+        durationSeconds: null,
+        quality: 'YouTube',
       };
       res.json(info);
     } catch (err) {
-      console.error('Error resolving movie stream:', err instanceof Error ? err.message : err);
-      res.status(502).json({ error: 'تعذر تجهيز رابط تشغيل الفيلم.' });
+      console.error('Error resolving YouTube movie:', err instanceof Error ? err.message : err);
+      res.status(502).json({ error: 'تعذر تجهيز تشغيل الفيلم.' });
     }
   });
 
@@ -1309,6 +1508,7 @@ async function startServer() {
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
       const isPlaylist =
         contentType.toLowerCase().includes('mpegurl') ||
+        contentType.toLowerCase().includes('text/plain') ||
         finalUrl.toLowerCase().includes('.m3u8') ||
         finalUrl.toLowerCase().includes('.m3u');
 
