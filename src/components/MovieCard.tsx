@@ -71,14 +71,16 @@ export function MovieCard({ movie, isActive, isLoadingStream, onSelect }: MovieC
           {movie.channelName ? (
             <p dir="auto" className="text-xs text-slate-400 truncate">
               {movie.channelName}
-              {movie.year ? ` · ${movie.year}` : ''}
+              {movie.publishedLabelAr ? ` · ${movie.publishedLabelAr}` : movie.year ? ` · ${movie.year}` : ''}
             </p>
           ) : movie.description ? (
             <p dir="auto" className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
               {movie.description}
             </p>
           ) : (
-            <p className="text-xs text-slate-500">فيلم كامل متاح على يوتيوب</p>
+            <p className="text-xs text-slate-500">
+              {movie.publishedLabelAr || 'فيلم كامل متاح على يوتيوب'}
+            </p>
           )}
         </div>
 

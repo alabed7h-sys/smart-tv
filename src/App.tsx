@@ -2,17 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Clock,
   Film,
   Globe2,
   LayoutGrid,
   List,
+  RefreshCw,
   RotateCcw,
   Search,
   Shuffle,
+  Trophy,
   Tv,
 } from 'lucide-react';
 import { ChannelCard } from './components/ChannelCard';
 import { CountrySidebar } from './components/CountrySidebar';
+import { LeagueSidebar } from './components/LeagueSidebar';
+import { MatchCard } from './components/MatchCard';
 import { MovieCard } from './components/MovieCard';
 import { MOVIE_GENRES, MovieGenreSidebar } from './components/MovieGenreSidebar';
 import { TvPlayerStage } from './components/TvPlayerStage';
@@ -21,18 +26,46 @@ import type {
   CatalogMeta,
   ChannelsResponse,
   FreeMovie,
+  MatchesResponse,
   MoviesResponse,
   MovieStreamInfo,
   TvChannel,
 } from './types/tv';
 
-type NavTab = 'all' | 'arab' | 'movies' | 'favorites';
+type NavTab = 'all' | 'arab' | 'movies' | 'matches' | 'favorites';
 type RatingFilter = 'all' | 'movies_clips' | 'geo_restricted';
+type MatchDatePreset = 'yesterday' | 'today' | 'tomorrow' | 'after_tomorrow' | 'week';
+type MatchStatusFilter = 'all' | 'live' | 'upcoming' | 'finished';
 
 const FAVORITES_KEY = 'worldtv_favorites_v1';
 const RECENT_KEY = 'worldtv_recent_v1';
 const PAGE_SIZE = 48;
-const MOVIES_PAGE_SIZE = 24;
+const MOVIES_PAGE_SIZE = 60;
+
+function getMeccaTodayIso(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Riyadh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+function getMeccaClockTime(): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Riyadh',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date());
+}
+
+function shiftIsoDateClient(isoDate: string, deltaDays: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays, 12, 0, 0));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
 
 function readStoredIds(key: string): string[] {
   try {
@@ -83,6 +116,17 @@ export default function App() {
   const [moviesLoading, setMoviesLoading] = useState(false);
   const [moviesError, setMoviesError] = useState<string | null>(null);
   const [loadingMovieId, setLoadingMovieId] = useState<string | null>(null);
+
+  // Live Football Matches State (Mecca Time)
+  const [selectedLeague, setSelectedLeague] = useState<string>('all');
+  const [matchDatePreset, setMatchDatePreset] = useState<MatchDatePreset>('today');
+  const [matchStatusFilter, setMatchStatusFilter] = useState<MatchStatusFilter>('all');
+  const [matchesData, setMatchesData] = useState<MatchesResponse | null>(null);
+  const [matchesLoading, setMatchesLoading] = useState(false);
+  const [matchesRefreshing, setMatchesRefreshing] = useState(false);
+  const [matchesError, setMatchesError] = useState<string | null>(null);
+  const [meccaClock, setMeccaClock] = useState<string>(() => getMeccaClockTime());
+  const [loadingChannelId, setLoadingChannelId] = useState<string | null>(null);
 
   const [activeChannel, setActiveChannel] = useState<TvChannel | null>(null);
   const [activeMovie, setActiveMovie] = useState<ActiveMoviePlayback | null>(null);
@@ -176,9 +220,84 @@ export default function App() {
     fetchMovies();
   }, [fetchMovies]);
 
+  // Live ticking Mecca clock when viewing Matches tab
+  useEffect(() => {
+    if (activeTab !== 'matches') return;
+    setMeccaClock(getMeccaClockTime());
+    const timer = window.setInterval(() => {
+      setMeccaClock(getMeccaClockTime());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTab]);
+
+  // Fetch Football Matches (live updated in Mecca Time)
+  const fetchMatches = useCallback(
+    async (options?: { force?: boolean; silent?: boolean }) => {
+      if (activeTab !== 'matches') return;
+      const force = Boolean(options?.force);
+      const silent = Boolean(options?.silent);
+      if (silent || force) {
+        setMatchesRefreshing(true);
+      } else {
+        setMatchesLoading(true);
+      }
+      if (!silent) setMatchesError(null);
+
+      try {
+        const todayMecca = getMeccaTodayIso();
+        let targetDate = todayMecca;
+        let range: 'day' | 'week' = 'day';
+        if (matchDatePreset === 'yesterday') targetDate = shiftIsoDateClient(todayMecca, -1);
+        else if (matchDatePreset === 'tomorrow') targetDate = shiftIsoDateClient(todayMecca, 1);
+        else if (matchDatePreset === 'after_tomorrow') targetDate = shiftIsoDateClient(todayMecca, 2);
+        else if (matchDatePreset === 'week') {
+          targetDate = todayMecca;
+          range = 'week';
+        }
+
+        const params = new URLSearchParams();
+        params.set('date', targetDate);
+        params.set('range', range);
+        params.set('league', selectedLeague);
+        params.set('status', matchStatusFilter);
+        if (debouncedQuery) params.set('q', debouncedQuery);
+        if (force) params.set('force', 'true');
+
+        const res = await fetch(`/api/matches?${params.toString()}`);
+        const data = (await res.json()) as MatchesResponse & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || 'تعذر تحميل مواعيد المباريات');
+        }
+        setMatchesData(data);
+        setMatchesError(null);
+      } catch (err) {
+        if (!silent) {
+          setMatchesError(err instanceof Error ? err.message : 'حدث خطأ أثناء تحميل المباريات');
+        }
+      } finally {
+        setMatchesLoading(false);
+        setMatchesRefreshing(false);
+      }
+    },
+    [activeTab, matchDatePreset, selectedLeague, matchStatusFilter, debouncedQuery],
+  );
+
+  useEffect(() => {
+    fetchMatches();
+  }, [fetchMatches]);
+
+  // Auto-refresh live matches every 30 seconds while tab is active
+  useEffect(() => {
+    if (activeTab !== 'matches') return;
+    const interval = window.setInterval(() => {
+      fetchMatches({ silent: true });
+    }, 30000);
+    return () => window.clearInterval(interval);
+  }, [activeTab, fetchMatches]);
+
   // Fetch public catalog channels when in TV / Arab / Favorites tabs
   const fetchPublicChannels = useCallback(async () => {
-    if (activeTab === 'movies') {
+    if (activeTab === 'movies' || activeTab === 'matches') {
       setChannelsLoading(false);
       setChannelsError(null);
       return;
@@ -272,6 +391,33 @@ export default function App() {
       setLoadingMovieId(null);
     }
   }, []);
+
+  const handlePlayChannelById = useCallback(async (channelId: string) => {
+    setLoadingChannelId(channelId);
+    setNoticeMessage(null);
+    try {
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelId)}`);
+      const data = (await res.json()) as TvChannel & { error?: string };
+      if (!res.ok || !data.id) {
+        throw new Error(data.error || 'تعذر تشغيل هذه القناة حالياً');
+      }
+      setActiveMovie(null);
+      setActiveChannel(data);
+      setRecentIds((prev) => [data.id, ...prev.filter((id) => id !== data.id)].slice(0, 40));
+      playerTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      setNoticeMessage(err instanceof Error ? err.message : 'تعذر تحميل القناة المطلوبة.');
+    } finally {
+      setLoadingChannelId(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    const channelParam = new URLSearchParams(window.location.search).get('channel');
+    if (channelParam && channelParam.trim()) {
+      handlePlayChannelById(channelParam.trim());
+    }
+  }, [handlePlayChannelById]);
 
   const handleToggleFavorite = useCallback((channelId: string) => {
     setFavoriteIds((prev) =>
@@ -413,6 +559,11 @@ export default function App() {
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
 
   const activeSectionTitle = useMemo(() => {
+    if (activeTab === 'matches') {
+      if (selectedLeague === 'all') return 'مواعيد المباريات بتوقيت مكة المكرمة';
+      const foundLeague = matchesData?.leagues.find((l) => l.id === selectedLeague);
+      return foundLeague ? foundLeague.nameAr : 'مواعيد المباريات';
+    }
     if (activeTab === 'movies') {
       const foundGenre = MOVIE_GENRES.find((g) => g.id === selectedMovieGenre);
       return foundGenre ? foundGenre.label : 'أفلام يوتيوب';
@@ -423,7 +574,12 @@ export default function App() {
     if (selectedCountry === 'ARAB') return 'الدول العربية';
     const found = meta?.countries.find((c) => c.code === selectedCountry);
     return found ? `${found.flag} ${found.nameAr}` : selectedCountry;
-  }, [activeTab, selectedMovieGenre, showRecentOnly, selectedCountry, meta?.countries]);
+  }, [activeTab, selectedLeague, matchesData?.leagues, selectedMovieGenre, showRecentOnly, selectedCountry, meta?.countries]);
+
+  const totalMatchesAcrossLeagues = useMemo(() => {
+    if (!matchesData?.leagues) return 0;
+    return matchesData.leagues.reduce((sum, l) => sum + l.matchCount, 0);
+  }, [matchesData?.leagues]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#090B0F] text-slate-100">
@@ -478,6 +634,17 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => handleNavTab('matches')}
+            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'matches'
+                ? 'text-emerald-300 border-emerald-400'
+                : 'text-slate-400 border-transparent hover:text-white'
+            }`}
+          >
+            مواعيد المباريات
+          </button>
+          <button
+            type="button"
             onClick={() => handleNavTab('favorites')}
             className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'favorites' && !showRecentOnly
@@ -491,21 +658,42 @@ export default function App() {
 
         {/* Zone 3: 1 Primary Action */}
         <div className="shrink-0">
-          <button
-            type="button"
-            onClick={handleRandomChannel}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Shuffle className="w-3.5 h-3.5" />
-            <span>{activeTab === 'movies' ? 'فيلم عشوائي' : 'قناة عشوائية'}</span>
-          </button>
+          {activeTab === 'matches' ? (
+            <button
+              type="button"
+              onClick={() => fetchMatches({ force: true })}
+              disabled={matchesRefreshing}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${matchesRefreshing ? 'animate-spin' : ''}`} />
+              <span>تحديث مباشر</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleRandomChannel}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Shuffle className="w-3.5 h-3.5" />
+              <span>{activeTab === 'movies' ? 'فيلم عشوائي' : 'قناة عشوائية'}</span>
+            </button>
+          )}
         </div>
       </header>
 
       {/* Main Workspace */}
       <div className="flex-1 flex min-w-0">
         {/* Contextual Sidebar */}
-        {activeTab === 'movies' ? (
+        {activeTab === 'matches' ? (
+          <LeagueSidebar
+            leagues={matchesData?.leagues || []}
+            selectedLeague={selectedLeague}
+            totalMatches={totalMatchesAcrossLeagues}
+            onSelectLeague={(leagueId) => setSelectedLeague(leagueId)}
+            isOpenMobile={isMobileSidebarOpen}
+            onCloseMobile={() => setIsMobileSidebarOpen(false)}
+          />
+        ) : activeTab === 'movies' ? (
           <MovieGenreSidebar
             selectedGenre={selectedMovieGenre}
             totalMovies={moviesData.total}
@@ -530,19 +718,21 @@ export default function App() {
 
         {/* Main Broadcast Viewport */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 space-y-6 max-w-[1440px] mx-auto w-full">
-          {/* Live TV / Movie Player Stage */}
-          <div ref={playerTopRef}>
-            <TvPlayerStage
-              channel={activeChannel}
-              activeMovie={activeMovie}
-              isFavorite={activeChannel ? favoriteSet.has(activeChannel.id) : false}
-              onToggleFavorite={handleToggleFavorite}
-              onNextChannel={() => handleNextOrPrev(1)}
-              onPrevChannel={() => handleNextOrPrev(-1)}
-              onRandomChannel={handleRandomChannel}
-              onStreamFailed={handleStreamFailed}
-            />
-          </div>
+          {/* Live TV / Movie Player Stage (hidden on Matches tab unless actively playing media) */}
+          {(activeTab !== 'matches' || activeChannel || activeMovie) && (
+            <div ref={playerTopRef}>
+              <TvPlayerStage
+                channel={activeChannel}
+                activeMovie={activeMovie}
+                isFavorite={activeChannel ? favoriteSet.has(activeChannel.id) : false}
+                onToggleFavorite={handleToggleFavorite}
+                onNextChannel={() => handleNextOrPrev(1)}
+                onPrevChannel={() => handleNextOrPrev(-1)}
+                onRandomChannel={handleRandomChannel}
+                onStreamFailed={handleStreamFailed}
+              />
+            </div>
+          )}
 
           {/* Mobile Quick Nav Strip */}
           <div className="flex md:hidden items-center gap-1.5 overflow-x-auto pb-1">
@@ -551,6 +741,7 @@ export default function App() {
                 ['all', 'جميع القنوات'],
                 ['arab', 'الدول العربية'],
                 ['movies', 'أفلام يوتيوب'],
+                ['matches', 'مواعيد المباريات'],
                 ['favorites', 'المفضلة'],
               ] as const
             ).map(([tabId, label]) => (
@@ -560,7 +751,9 @@ export default function App() {
                 onClick={() => handleNavTab(tabId)}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === tabId && !showRecentOnly
-                    ? 'bg-amber-500 text-slate-950 font-semibold'
+                    ? tabId === 'matches'
+                      ? 'bg-emerald-500 text-slate-950 font-semibold'
+                      : 'bg-amber-500 text-slate-950 font-semibold'
                     : 'bg-[#11151C] text-slate-300 border border-white/[0.08]'
                 }`}
               >
@@ -593,12 +786,20 @@ export default function App() {
                   onClick={() => setIsMobileSidebarOpen(true)}
                   className="lg:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#151A24] border border-white/[0.1] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {activeTab === 'movies' ? (
+                  {activeTab === 'matches' ? (
+                    <Trophy className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : activeTab === 'movies' ? (
                     <Film className="w-3.5 h-3.5 text-sky-400" />
                   ) : (
                     <Globe2 className="w-3.5 h-3.5 text-amber-400" />
                   )}
-                  <span>{activeTab === 'movies' ? 'أقسام أفلام يوتيوب' : 'اختر الدولة'}</span>
+                  <span>
+                    {activeTab === 'matches'
+                      ? 'اختر البطولة'
+                      : activeTab === 'movies'
+                        ? 'أقسام أفلام يوتيوب'
+                        : 'اختر الدولة'}
+                  </span>
                 </button>
 
                 <div>
@@ -606,14 +807,18 @@ export default function App() {
                     {activeSectionTitle}
                   </h2>
                   <p className="text-xs text-slate-400 tabular-nums mt-0.5">
-                    {activeTab === 'movies'
-                      ? moviesLoading
-                        ? 'جاري تحميل أفلام يوتيوب...'
-                        : `${moviesData.total.toLocaleString('en-US')} فيلم يوتيوب متاح`
-                      : channelsLoading
-                        ? 'جاري تحميل القنوات...'
-                        : `${channelsData.total.toLocaleString('en-US')} قناة متاحة`}
-                    {activeTab !== 'movies' && meta && !channelsLoading
+                    {activeTab === 'matches'
+                      ? matchesLoading
+                        ? 'جاري تحميل جدول المباريات المباشر...'
+                        : `${(matchesData?.total ?? 0).toLocaleString('en-US')} مباراة · تحديث تلقائي كل 30 ثانية`
+                      : activeTab === 'movies'
+                        ? moviesLoading
+                          ? 'جاري تحميل أفلام يوتيوب...'
+                          : `${moviesData.total.toLocaleString('en-US')} فيلم يوتيوب متاح`
+                        : channelsLoading
+                          ? 'جاري تحميل القنوات...'
+                          : `${channelsData.total.toLocaleString('en-US')} قناة متاحة`}
+                    {activeTab !== 'movies' && activeTab !== 'matches' && meta && !channelsLoading
                       ? ` · من إجمالي ${meta.countries.length.toLocaleString('en-US')} دولة`
                       : ''}
                   </p>
@@ -622,6 +827,16 @@ export default function App() {
 
               {/* Search + Action Filters */}
               <div className="flex flex-wrap items-center gap-2">
+                {activeTab === 'matches' && (
+                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0E1815] border border-emerald-500/30 text-xs text-emerald-300 whitespace-nowrap shrink-0">
+                    <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>توقيت مكة الآن:</span>
+                    <span className="font-mono tabular-nums font-semibold text-white">
+                      {meccaClock}
+                    </span>
+                  </div>
+                )}
+
                 <div className="relative flex-1 sm:flex-initial sm:w-60">
                   <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -629,15 +844,17 @@ export default function App() {
                     value={searchInput}
                     onChange={(e) => setSearchInput(e.target.value)}
                     placeholder={
-                      activeTab === 'movies'
-                        ? 'ابحث عن فيلم على يوتيوب...'
-                        : 'ابحث باسم القناة أو الدولة...'
+                      activeTab === 'matches'
+                        ? 'ابحث بالفريق أو القناة الناقلة...'
+                        : activeTab === 'movies'
+                          ? 'ابحث عن فيلم على يوتيوب...'
+                          : 'ابحث باسم القناة أو الدولة...'
                     }
                     className="w-full bg-[#11151C] border border-white/[0.09] rounded-lg pr-9 pl-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60"
                   />
                 </div>
 
-                {activeTab !== 'movies' && (
+                {activeTab !== 'movies' && activeTab !== 'matches' && (
                   <>
                     <button
                       type="button"
@@ -716,7 +933,7 @@ export default function App() {
             </div>
 
             {/* Content Classification Bar + Color Key */}
-            {activeTab !== 'movies' && (
+            {activeTab !== 'movies' && activeTab !== 'matches' && (
               <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0E1218] border border-white/[0.07]">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-xs text-slate-400 ml-1 whitespace-nowrap">تصنيف المحتوى:</span>
@@ -762,8 +979,102 @@ export default function App() {
               </div>
             )}
 
-            {/* Category / Movie Genre Filter Tabs */}
-            {activeTab === 'movies' ? (
+            {/* Matches Date / Status / League Filter Bars */}
+            {activeTab === 'matches' ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0E1218] border border-white/[0.07]">
+                  {/* Date Presets */}
+                  <div className="flex items-center gap-1.5 overflow-x-auto">
+                    {(
+                      [
+                        ['yesterday', 'أمس'],
+                        ['today', 'اليوم'],
+                        ['tomorrow', 'غداً'],
+                        ['after_tomorrow', 'بعد غد'],
+                        ['week', 'الأيام القادمة'],
+                      ] as const
+                    ).map(([presetId, label]) => (
+                      <button
+                        key={presetId}
+                        type="button"
+                        onClick={() => setMatchDatePreset(presetId)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          matchDatePreset === presetId
+                            ? 'bg-emerald-500 text-slate-950 font-semibold'
+                            : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Status Filter */}
+                  <div className="flex items-center gap-1.5 overflow-x-auto">
+                    {(
+                      [
+                        ['all', 'كل الحالات'],
+                        ['live', 'مباشرة الآن'],
+                        ['upcoming', 'لم تبدأ'],
+                        ['finished', 'انتهت'],
+                      ] as const
+                    ).map(([statusId, label]) => (
+                      <button
+                        key={statusId}
+                        type="button"
+                        onClick={() => setMatchStatusFilter(statusId)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          matchStatusFilter === statusId
+                            ? 'bg-white/15 text-white font-semibold'
+                            : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Quick League Filter Tabs */}
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedLeague('all')}
+                    className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      selectedLeague === 'all'
+                        ? 'bg-emerald-500 text-slate-950 font-semibold'
+                        : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                    }`}
+                  >
+                    <span>جميع البطولات</span>
+                    <span className="font-mono tabular-nums text-[11px] opacity-80">
+                      {totalMatchesAcrossLeagues}
+                    </span>
+                  </button>
+
+                  {matchesData?.leagues.map((lg) => {
+                    const active = selectedLeague === lg.id;
+                    return (
+                      <button
+                        key={lg.id}
+                        type="button"
+                        onClick={() => setSelectedLeague(lg.id)}
+                        className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          active
+                            ? 'bg-emerald-500 text-slate-950 font-semibold'
+                            : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                        }`}
+                      >
+                        <span>{lg.nameAr}</span>
+                        <span className="font-mono tabular-nums text-[11px] opacity-80">
+                          {lg.matchCount}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : activeTab === 'movies' ? (
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1.5">
                 {MOVIE_GENRES.map((genre) => {
                   const active = selectedMovieGenre === genre.id;
@@ -806,6 +1117,7 @@ export default function App() {
                 {meta?.categories.map((cat) => {
                   const active = selectedCategory === cat.id;
                   const isGeoCat = cat.id === 'geo_restricted';
+                  const isBeinCat = cat.id === 'bein_sports';
                   return (
                     <button
                       key={cat.id}
@@ -816,12 +1128,16 @@ export default function App() {
                       }}
                       className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         active
-                          ? isGeoCat
-                            ? 'bg-violet-500 text-white font-semibold'
-                            : 'bg-amber-500 text-slate-950 font-semibold'
-                          : isGeoCat
-                            ? 'bg-[#141122] text-violet-300 border border-violet-500/35 hover:border-violet-400/60'
-                            : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
+                          ? isBeinCat
+                            ? 'bg-emerald-500 text-slate-950 font-semibold'
+                            : isGeoCat
+                              ? 'bg-violet-500 text-white font-semibold'
+                              : 'bg-amber-500 text-slate-950 font-semibold'
+                          : isBeinCat
+                            ? 'bg-[#0D1E19] text-emerald-300 border border-emerald-500/40 hover:border-emerald-400/70'
+                            : isGeoCat
+                              ? 'bg-[#141122] text-violet-300 border border-violet-500/35 hover:border-violet-400/60'
+                              : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
                       }`}
                     >
                       <span>{cat.nameAr}</span>
@@ -831,9 +1147,11 @@ export default function App() {
                             ? isGeoCat
                               ? 'text-violet-100'
                               : 'text-slate-900/80'
-                            : isGeoCat
-                              ? 'text-violet-300/75'
-                              : 'text-slate-500'
+                            : isBeinCat
+                              ? 'text-emerald-300/80'
+                              : isGeoCat
+                                ? 'text-violet-300/75'
+                                : 'text-slate-500'
                         }`}
                       >
                         {cat.channelCount.toLocaleString('en-US')}
@@ -846,6 +1164,25 @@ export default function App() {
           </section>
 
           {/* Error Banners */}
+          {activeTab === 'matches' && matchesError && (
+            <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-rose-200">
+                  تعذر جلب مواعيد المباريات
+                </h3>
+                <p className="text-xs text-rose-300/80 mt-1">{matchesError}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => fetchMatches({ force: true })}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>إعادة المحاولة</span>
+              </button>
+            </div>
+          )}
+
           {activeTab === 'movies' && moviesError && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -865,7 +1202,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab !== 'movies' && (metaError || channelsError) && (
+          {activeTab !== 'movies' && activeTab !== 'matches' && (metaError || channelsError) && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h3 className="font-display text-sm font-semibold text-rose-200">
@@ -890,7 +1227,71 @@ export default function App() {
           )}
 
           {/* Content Grid / List */}
-          {activeTab === 'movies' ? (
+          {activeTab === 'matches' ? (
+            matchesLoading ? (
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
+                {Array.from({ length: 6 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="h-[146px] rounded-xl bg-[#11151C] border border-white/[0.06] animate-pulse p-4 flex flex-col justify-between"
+                  >
+                    <div className="h-3 w-1/3 rounded bg-white/[0.06]" />
+                    <div className="h-8 w-full rounded bg-white/[0.05]" />
+                    <div className="h-3 w-1/2 rounded bg-white/[0.04]" />
+                  </div>
+                ))}
+              </div>
+            ) : !matchesData || matchesData.items.length === 0 ? (
+              <div className="bg-[#11151C] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
+                <div className="w-12 h-12 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto mb-3 text-emerald-400">
+                  <Trophy className="w-5 h-5" />
+                </div>
+                <h3 className="font-display text-base font-semibold text-white">
+                  لا توجد مباريات مجدولة ضمن هذا الفلتر حالياً
+                </h3>
+                <p className="text-xs text-slate-400 mt-1.5 max-w-md mx-auto">
+                  بعض البطولات مثل دوري أبطال أوروبا أو الدوري المصري تُلعب في أيام محددة من الأسبوع. يمكنك عرض مباريات الأيام القادمة أو تصفح جميع البطولات.
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                  {matchDatePreset !== 'week' && (
+                    <button
+                      type="button"
+                      onClick={() => setMatchDatePreset('week')}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      <span>عرض مباريات الأيام القادمة</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedLeague('all');
+                      setMatchStatusFilter('all');
+                      setSearchInput('');
+                      setDebouncedQuery('');
+                      setMatchDatePreset('today');
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-white text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>إعادة ضبط الفلاتر</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
+                {matchesData.items.map((match) => (
+                  <MatchCard
+                    key={match.id}
+                    match={match}
+                    showDateLabel={matchDatePreset === 'week'}
+                    onPlayChannel={handlePlayChannelById}
+                    isLoadingChannel={loadingChannelId === match.matchedChannel?.id}
+                  />
+                ))}
+              </div>
+            )
+          ) : activeTab === 'movies' ? (
             moviesLoading ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
                 {Array.from({ length: 8 }).map((_, idx) => (

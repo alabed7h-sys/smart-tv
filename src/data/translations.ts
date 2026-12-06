@@ -36,6 +36,7 @@ export const CATEGORY_TRANSLATIONS: Record<string, string> = {
   public: 'خدمة عامة',
   interactive: 'تفاعلية',
   radio: 'راديو مرئي',
+  bein_sports: 'قنوات beIN Sports',
   geo_restricted: 'مشفرة إقليمياً',
   undefined: 'متنوعة',
 };

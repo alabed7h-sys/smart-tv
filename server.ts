@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import dnsSync from 'node:dns';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -12,7 +14,12 @@ import type {
   CatalogMeta,
   ChannelsResponse,
   ContentRating,
+  FootballMatch,
   FreeMovie,
+  MatchesResponse,
+  MatchedBroadcastChannel,
+  MatchLeagueMeta,
+  MatchState,
   MoviesResponse,
   MovieStreamInfo,
   StreamSource,
@@ -20,6 +27,8 @@ import type {
   TvChannel,
   TvCountry,
 } from './src/types/tv.ts';
+
+dnsSync.setDefaultResultOrder('ipv4first');
 
 const PORT = Number(process.env.PORT || 3000);
 const IPTV_API_BASE = 'https://iptv-org.github.io/api';
@@ -120,6 +129,44 @@ const ADULT_PATTERN = /\b(xxx|nsfw|porn|erotic|playboy|hustler|brazzers|dorcel|s
 const MOVIES_CLIPS_CATEGORIES = new Set(['movies', 'series', 'classic', 'comedy', 'entertainment', 'animation']);
 const MOVIES_CLIPS_PATTERN = /\b(movie|movies|cinema|film|films|clips|series|vod|box\s?office|mbc\s?2|mbc\s?max|mbc\s?action|rotana\s?cinema|aflam|zee\s?aflam)\b|(أفلام|افلام|سينما|مسلسلات|مقاطع)/i;
 
+const BEIN_CHANNEL_PATTERN = /\bbein\s*sports?\b|^bein(?:\b|\d)/i;
+const YOUTUBE_BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
+const MOVIES_CACHE_TTL = 2 * 60 * 60 * 1000;
+const MOVIES_CACHE_FILE = '/tmp/worldtv-youtube-movies.json';
+const youtubeEmbedCache = new Map<string, { ok: boolean; at: number }>();
+
+function extractYoutubeEmbedVideoId(url: string): string | null {
+  const m = url.match(/^https:\/\/www\.youtube\.com\/embed\/([A-Za-z0-9_-]{11})(?:[/?#]|$)/);
+  return m ? m[1] : null;
+}
+
+async function verifyYoutubeEmbeddable(videoId: string): Promise<boolean> {
+  const cached = youtubeEmbedCache.get(videoId);
+  if (cached && Date.now() - cached.at < MOVIES_CACHE_TTL) {
+    return cached.ok;
+  }
+  let ok = false;
+  try {
+    const res = await fetch(`https://www.youtube.com/embed/${encodeURIComponent(videoId)}`, {
+      signal: AbortSignal.timeout(4500),
+      headers: { 'User-Agent': YOUTUBE_BROWSER_UA },
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const blocked =
+        /UNPLAYABLE|Playback on other websites has been disabled|Video unavailable|LOGIN_REQUIRED|EMBEDDING_DISABLED|PRIVATE_VIDEO|This video is not available/i.test(
+          html,
+        );
+      ok = !blocked && /ytcfg\.set|"status":"OK"/i.test(html);
+    }
+  } catch {
+    ok = false;
+  }
+  youtubeEmbedCache.set(videoId, { ok, at: Date.now() });
+  return ok;
+}
+
 function isAdultChannel(name: string, categories: string[], isNsfwFlag?: boolean): boolean {
   if (isNsfwFlag) return true;
   if (categories.some((c) => c === 'xxx' || c === 'skoly')) return true;
@@ -200,6 +247,12 @@ async function verifyStreamUrl(url: string, forceCheck = false): Promise<boolean
   const task = (async (): Promise<boolean> => {
     let ok = false;
     try {
+      const ytId = extractYoutubeEmbedVideoId(url);
+      if (ytId) {
+        ok = await verifyYoutubeEmbeddable(ytId);
+        return ok;
+      }
+
       const { response, finalUrl } = await fetchWithSafeRedirects(url, STREAM_CHECK_TIMEOUT_MS);
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
@@ -316,8 +369,12 @@ async function verifyStreamUrl(url: string, forceCheck = false): Promise<boolean
   return task;
 }
 
-async function verifyUrlsConcurrently(urls: string[], concurrency = 25): Promise<void> {
-  const unique = [...new Set(urls)].filter((u) => !isHealthFresh(u));
+async function verifyUrlsConcurrently(
+  urls: string[],
+  concurrency = 25,
+  forceCheck = false,
+): Promise<void> {
+  const unique = [...new Set(urls)].filter((u) => forceCheck || !isHealthFresh(u));
   if (unique.length === 0) return;
 
   let index = 0;
@@ -327,7 +384,7 @@ async function verifyUrlsConcurrently(urls: string[], concurrency = 25): Promise
       while (index < unique.length) {
         const current = unique[index++];
         if (current) {
-          await verifyStreamUrl(current);
+          await verifyStreamUrl(current, forceCheck);
         }
       }
     }),
@@ -370,7 +427,12 @@ function rebuildStoreMeta(store: CatalogStore): void {
   const categories: TvCategory[] = [];
   for (const [id, count] of categoryCounts.entries()) {
     const rawCat = store.categoryMap.get(id);
-    const fallbackEn = id === 'geo_restricted' ? 'Geo-Restricted' : id;
+    const fallbackEn =
+      id === 'bein_sports'
+        ? 'beIN Sports'
+        : id === 'geo_restricted'
+          ? 'Geo-Restricted'
+          : id;
     categories.push({
       id,
       nameEn: rawCat?.name || fallbackEn,
@@ -378,7 +440,11 @@ function rebuildStoreMeta(store: CatalogStore): void {
       channelCount: count,
     });
   }
-  categories.sort((a, b) => b.channelCount - a.channelCount);
+  categories.sort((a, b) => {
+    if (a.id === 'bein_sports' && b.id !== 'bein_sports') return -1;
+    if (b.id === 'bein_sports' && a.id !== 'bein_sports') return 1;
+    return b.channelCount - a.channelCount;
+  });
 
   store.channelById = channelById;
   store.meta = {
@@ -549,6 +615,34 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
       );
       if (isAdultChannel(ch.name, cats, Boolean(ch.is_nsfw))) continue;
 
+      const isBeinChannel =
+        BEIN_CHANNEL_PATTERN.test(ch.name) ||
+        BEIN_CHANNEL_PATTERN.test(ch.id) ||
+        (ch.network ? BEIN_CHANNEL_PATTERN.test(ch.network) : false) ||
+        (Array.isArray(ch.alt_names) && ch.alt_names.some((a) => BEIN_CHANNEL_PATTERN.test(a)));
+
+      if (isBeinChannel && !cats.includes('bein_sports')) {
+        cats.push('bein_sports');
+      }
+
+      // Add extra verified open-source FAST mirror for beIN SPORTS XTRA
+      if (ch.id === 'beINSPORTSXTRA.us') {
+        const extraMirror = 'https://amg01334-beinsportsllc-beinxtra-localnow-kcy6r.amagi.tv/playlist.m3u8';
+        if (!streams.some((s) => s.url === extraMirror)) {
+          const mirrorId = crypto.createHash('sha1').update(`${ch.id}:${extraMirror}`).digest('hex').slice(0, 14);
+          streamUrlById.set(mirrorId, extraMirror);
+          streams.push({
+            id: mirrorId,
+            url: extraMirror,
+            quality: '1080p',
+            title: 'LocalNow FAST Mirror',
+            isHttps: true,
+            labels: [],
+          });
+          totalStreams++;
+        }
+      }
+
       const hasGeoBlockedStream = streams.some((s) => isStreamGeoBlocked(s));
       const hasOpenStream = streams.some((s) => !isStreamGeoBlocked(s));
 
@@ -600,6 +694,220 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
       channelById.set(item.id, item);
     }
 
+    // Discover official live YouTube beIN Sports channels (multi-language)
+    interface DiscoveredYtBein {
+      id: string;
+      name: string;
+      country: string;
+      website: string;
+      videoId: string;
+      logo: string | null;
+    }
+
+    const discoveredYtBein: DiscoveredYtBein[] = [];
+    const seenYtVideoIds = new Set<string>();
+
+    const youtubeBeinTargets = [
+      {
+        handle: '@beINSPORTSUSA',
+        id: 'beINSPORTSXtra.us.yt',
+        name: 'beIN SPORTS XTRA Live (مباشر - إنجليزي)',
+        country: 'US',
+        website: 'https://www.youtube.com/@beINSPORTSUSA',
+      },
+      {
+        handle: '@beINSPORTSTurkiye',
+        id: 'beINSPORTSHaber.tr.yt',
+        name: 'beIN SPORTS Haber (مباشر - تركي)',
+        country: 'TR',
+        website: 'https://www.youtube.com/@beINSPORTSTurkiye',
+      },
+      {
+        handle: '@beINSPORTS',
+        id: 'beINSPORTSArabic.qa.yt',
+        name: 'beIN SPORTS الإخبارية (مباشر - عربي)',
+        country: 'QA',
+        website: 'https://www.youtube.com/@beINSPORTS',
+      },
+      {
+        handle: '@beINSPORTSFrance',
+        id: 'beINSPORTSFrance.fr.yt',
+        name: 'beIN SPORTS France (مباشر - فرنسي)',
+        country: 'FR',
+        website: 'https://www.youtube.com/@beINSPORTSFrance',
+      },
+      {
+        handle: '@beINSPORTSAsia',
+        id: 'beINSPORTSAsia.sg.yt',
+        name: 'beIN SPORTS Asia (مباشر - إنجليزي)',
+        country: 'SG',
+        website: 'https://www.youtube.com/@beINSPORTSAsia',
+      },
+    ];
+
+    const handleLiveHits = await Promise.all(
+      youtubeBeinTargets.map(async (target) => {
+        try {
+          const r = await fetch(`https://www.youtube.com/${target.handle}/live`, {
+            redirect: 'follow',
+            signal: AbortSignal.timeout(4500),
+            headers: { 'User-Agent': YOUTUBE_BROWSER_UA },
+          });
+          if (!r.ok) return null;
+          const html = await r.text();
+          if (!/"isLive":true/.test(html)) return null;
+          const vidMatch = html.match(
+            /<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})"/,
+          );
+          const videoId = vidMatch?.[1];
+          if (!videoId) return null;
+          const avatarMatch = html.match(
+            /"avatar":\{"thumbnails":\[\{"url":"(https:\/\/yt3\.googleusercontent\.com\/[^"]+)"/,
+          );
+          return {
+            id: target.id,
+            name: target.name,
+            country: target.country,
+            website: target.website,
+            videoId,
+            logo: avatarMatch?.[1] || null,
+          };
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    for (const hit of handleLiveHits) {
+      if (hit && !seenYtVideoIds.has(hit.videoId)) {
+        seenYtVideoIds.add(hit.videoId);
+        discoveredYtBein.push(hit);
+      }
+    }
+
+    // Also search YouTube Live for official beIN SPORTS live broadcasts (catches channels like beIN SPORTS Haber / Arşiv)
+    try {
+      const liveSearchRes = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        signal: AbortSignal.timeout(6000),
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': YOUTUBE_BROWSER_UA,
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        body: JSON.stringify({
+          context: { client: { clientName: 'WEB', clientVersion: '2.20240529.01.00', hl: 'en', gl: 'US' } },
+          query: 'beIN SPORTS',
+          params: 'EgJAAQ==', // Live broadcasts only
+        }),
+      });
+      if (liveSearchRes.ok) {
+        const liveData = (await liveSearchRes.json()) as {
+          contents?: {
+            twoColumnSearchResultsRenderer?: {
+              primaryContents?: {
+                sectionListRenderer?: {
+                  contents?: Array<{
+                    itemSectionRenderer?: {
+                      contents?: Array<{
+                        videoRenderer?: {
+                          videoId?: string;
+                          title?: { runs?: Array<{ text?: string }> };
+                          ownerText?: { runs?: Array<{ text?: string }> };
+                          badges?: Array<{ metadataBadgeRenderer?: { label?: string } }>;
+                          channelThumbnailSupportedRenderers?: {
+                            channelThumbnailWithLinkRenderer?: {
+                              thumbnail?: { thumbnails?: Array<{ url?: string }> };
+                            };
+                          };
+                        };
+                      }>;
+                    };
+                  }>;
+                };
+              };
+            };
+          };
+        };
+        const secs =
+          liveData.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+        for (const sec of secs) {
+          for (const item of sec.itemSectionRenderer?.contents || []) {
+            const v = item.videoRenderer;
+            if (!v?.videoId || seenYtVideoIds.has(v.videoId)) continue;
+            const owner = v.ownerText?.runs?.[0]?.text?.trim() || '';
+            const title = (v.title?.runs || []).map((r) => r.text || '').join('').trim();
+            const isOfficialOwner = /\bbein\s*sports\b/i.test(owner);
+            const isLive = (v.badges || []).some((b) => /live/i.test(b.metadataBadgeRenderer?.label || ''));
+            if (!isOfficialOwner || !isLive) continue;
+
+            seenYtVideoIds.add(v.videoId);
+            const isTurkish = /türkiye|haber|arşiv|canlı/i.test(`${owner} ${title}`);
+            const isFrench = /france/i.test(`${owner} ${title}`);
+            const isArabic = /[\u0600-\u06FF]/.test(`${owner} ${title}`);
+            const country = isTurkish ? 'TR' : isFrench ? 'FR' : isArabic ? 'QA' : 'US';
+            const langTag = isTurkish ? 'تركي' : isFrench ? 'فرنسي' : isArabic ? 'عربي' : 'إنجليزي';
+            const logo =
+              v.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer?.thumbnail?.thumbnails?.[0]?.url ||
+              null;
+
+            discoveredYtBein.push({
+              id: `beIN_${v.videoId}.yt`,
+              name: `${title.replace(/\s*\|\s*#?beINSPORTS.*$/i, '').slice(0, 48)} (${langTag})`,
+              country,
+              website: `https://www.youtube.com/watch?v=${encodeURIComponent(v.videoId)}`,
+              videoId: v.videoId,
+              logo,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore transient live search failures
+    }
+
+    for (const found of discoveredYtBein) {
+      if (channelById.has(found.id)) continue;
+      const embedUrl = `https://www.youtube.com/embed/${encodeURIComponent(found.videoId)}?autoplay=1&rel=0`;
+      const streamId = crypto.createHash('sha1').update(`${found.id}:${embedUrl}`).digest('hex').slice(0, 14);
+      streamUrlById.set(streamId, embedUrl);
+      totalStreams++;
+      const rawC = countryMap.get(found.country);
+      const cats = ['bein_sports', 'sports'];
+      for (const cat of cats) {
+        categoryCounts.set(cat, (categoryCounts.get(cat) || 0) + 1);
+      }
+      countryCounts.set(found.country, (countryCounts.get(found.country) || 0) + 1);
+      if (ARAB_COUNTRY_CODES.has(found.country)) arabChannelCount++;
+
+      const ytChannel: TvChannel = {
+        id: found.id,
+        name: found.name,
+        altNames: ['beIN Sports', 'YouTube Live'],
+        country: found.country,
+        countryNameAr: getCountryNameAr(found.country, rawC?.name || found.country),
+        countryFlag: rawC?.flag || '🌐',
+        categories: cats,
+        logo: found.logo,
+        website: found.website,
+        streams: [
+          {
+            id: streamId,
+            url: embedUrl,
+            quality: '1080p',
+            title: 'YouTube Live Official',
+            isHttps: true,
+            labels: [],
+          },
+        ],
+        contentRating: 'general',
+        isGeoRestricted: false,
+        hasOpenStream: true,
+      };
+      channels.push(ytChannel);
+      channelById.set(ytChannel.id, ytChannel);
+    }
+
     // Sort channels: Arab countries & news/general first, or alphabetical with HTTPS & logos prioritized
     channels.sort((a, b) => {
       const aHasLogo = a.logo ? 1 : 0;
@@ -628,7 +936,12 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
     const categories: TvCategory[] = [];
     for (const [id, count] of categoryCounts.entries()) {
       const rawCat = categoryMap.get(id);
-      const fallbackEn = id === 'geo_restricted' ? 'Geo-Restricted' : id;
+      const fallbackEn =
+        id === 'bein_sports'
+          ? 'beIN Sports'
+          : id === 'geo_restricted'
+            ? 'Geo-Restricted'
+            : id;
       categories.push({
         id,
         nameEn: rawCat?.name || fallbackEn,
@@ -636,7 +949,11 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         channelCount: count,
       });
     }
-    categories.sort((a, b) => b.channelCount - a.channelCount);
+    categories.sort((a, b) => {
+      if (a.id === 'bein_sports' && b.id !== 'bein_sports') return -1;
+      if (b.id === 'bein_sports' && a.id !== 'bein_sports') return 1;
+      return b.channelCount - a.channelCount;
+    });
 
     const store: CatalogStore = {
       channels,
@@ -655,7 +972,15 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
       loadedAt: Date.now(),
     };
 
-    // Immediately strip any streams already known dead from disk cache
+    // Force-verify all bein_sports candidate streams cleanly so every live link stays in the standalone category
+    const beinUrls = channels
+      .filter((ch) => ch.categories.includes('bein_sports'))
+      .flatMap((ch) => ch.streams.map((s) => s.url));
+    if (beinUrls.length > 0) {
+      await verifyUrlsConcurrently(beinUrls, 6, true);
+    }
+
+    // Immediately strip any streams already known dead from disk cache or initial verification
     pruneDeadFromStore(store);
     cachedCatalog = store;
     startBackgroundVerification(store);
@@ -1026,6 +1351,26 @@ async function startServer() {
     }
   });
 
+  app.get('/api/channels/:id', async (req: Request, res: Response) => {
+    try {
+      const store = await loadCatalog();
+      const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+      if (!id) {
+        res.status(400).json({ error: 'معرف القناة غير صالح.' });
+        return;
+      }
+      const channel = store.channelById.get(id);
+      if (!channel) {
+        res.status(404).json({ error: 'القناة غير متوفرة حالياً في قائمة القنوات.' });
+        return;
+      }
+      res.json(channel);
+    } catch (err) {
+      console.error('Error fetching channel by id:', err);
+      res.status(502).json({ error: 'تعذر تحميل بيانات القناة.' });
+    }
+  });
+
   app.post('/api/channels/:id/prune-stream', async (req: Request, res: Response) => {
     try {
       const store = await loadCatalog();
@@ -1096,64 +1441,124 @@ async function startServer() {
     }
   });
 
-  // YouTube Full-Length Movies (Arabic, American, French, Italian)
+  // YouTube Full-Length Movies (Arabic, American, French, Italian) — 60 per category, sorted newest to oldest
   type YoutubeMovieLang = 'arabic' | 'american' | 'french' | 'italian';
   interface YoutubeCategoryConfig {
     labelAr: string;
-    acceptLanguage: string;
+    gl: string;
     searchSuffix: string;
     queries: string[];
   }
 
+  const TARGET_MOVIES_PER_CATEGORY = 60;
+
   const YOUTUBE_MOVIE_CONFIG: Record<YoutubeMovieLang, YoutubeCategoryConfig> = {
     arabic: {
       labelAr: 'أفلام عربية',
-      acceptLanguage: 'ar,en;q=0.7',
+      gl: 'EG',
       searchSuffix: 'فيلم عربي كامل',
       queries: [
         'فيلم عربي كامل بدون حذف',
         'فيلم مصري كامل جودة عالية',
+        'افلام عربية جديدة كاملة',
+        'افلام مصرية 2024 كاملة',
+        'فيلم عربي كوميدي كامل',
+        'فيلم عربي اكشن كامل',
+        'فيلم عربي درامي كامل',
+        'افلام عربية 2025 كاملة',
         'افلام عربية كلاسيكية كاملة',
+        'فيلم سوري لبناني كامل',
       ],
     },
     american: {
       labelAr: 'أفلام أمريكية',
-      acceptLanguage: 'en-US,en;q=0.9',
+      gl: 'US',
       searchSuffix: 'full movie english',
       queries: [
         'full movie english free hollywood action',
-        'classic american movie full length free',
+        'new action full movie english 2024',
+        'new thriller full movie english 2025',
         'comedy thriller full movie english free',
+        'hollywood sci fi full movie english',
+        'free drama movie full length english',
+        'hollywood mystery thriller full movie',
+        'classic american movie full length free',
+        'western full movie english free',
+        'horror full movie english free',
       ],
     },
     french: {
       labelAr: 'أفلام فرنسية',
-      acceptLanguage: 'fr-FR,fr;q=0.9,en;q=0.7',
+      gl: 'FR',
       searchSuffix: 'film complet en francais',
       queries: [
         'film complet en francais',
+        'film francais 2024 complet',
+        'film francais 2025 complet',
         'cinema francais film complet',
         'comedie francaise film complet gratuit',
+        'film action complet en francais',
+        'film policier thriller complet en francais',
+        'film drame complet en francais',
+        'film science fiction complet en francais',
+        'film d amour complet en francais',
       ],
     },
     italian: {
       labelAr: 'أفلام إيطالية',
-      acceptLanguage: 'it-IT,it;q=0.9,en;q=0.7',
+      gl: 'IT',
       searchSuffix: 'film completo in italiano',
       queries: [
         'film completo in italiano',
+        'film italiano 2024 completo',
+        'film italiano 2025 completo',
         'cinema italiano film completo gratis',
         'commedia italiana film completo',
+        'film azione completo in italiano',
+        'film thriller giallo completo in italiano',
+        'film drammatico completo in italiano',
+        'film western spaghetti completo italiano',
+        'film sentimentale completo in italiano',
       ],
     },
   };
 
-  const YOUTUBE_BROWSER_UA =
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
-  const MOVIES_CACHE_TTL = 2 * 60 * 60 * 1000;
   const youtubeCategoryCache = new Map<string, { items: FreeMovie[]; at: number }>();
   const youtubeInflight = new Map<string, Promise<FreeMovie[]>>();
-  const youtubeEmbedCache = new Map<string, { ok: boolean; at: number }>();
+  let moviesDiskCacheLoaded = false;
+
+  async function ensureMoviesDiskCacheLoaded(): Promise<void> {
+    if (moviesDiskCacheLoaded) return;
+    moviesDiskCacheLoaded = true;
+    try {
+      const raw = await fs.readFile(MOVIES_CACHE_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, { items: FreeMovie[]; at: number }>;
+      const now = Date.now();
+      for (const [lang, entry] of Object.entries(parsed)) {
+        if (
+          entry &&
+          Array.isArray(entry.items) &&
+          typeof entry.at === 'number' &&
+          now - entry.at < MOVIES_CACHE_TTL &&
+          entry.items.length >= TARGET_MOVIES_PER_CATEGORY
+        ) {
+          youtubeCategoryCache.set(lang, entry);
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable temp cache
+    }
+  }
+
+  function saveMoviesDiskCache(): void {
+    const out: Record<string, { items: FreeMovie[]; at: number }> = {};
+    for (const [lang, entry] of youtubeCategoryCache.entries()) {
+      if (entry.items.length > 0) {
+        out[lang] = entry;
+      }
+    }
+    fs.writeFile(MOVIES_CACHE_FILE, JSON.stringify(out), 'utf8').catch(() => {});
+  }
 
   function parseYoutubeDurationSeconds(lengthText: string): number {
     const parts = lengthText
@@ -1185,123 +1590,197 @@ async function startServer() {
     return m ? m[1] : null;
   }
 
+  function parsePublishedTimeEn(text: string | undefined): {
+    publishedAtMs: number;
+    publishedLabelAr: string | null;
+  } {
+    const now = Date.now();
+    if (!text) return { publishedAtMs: 0, publishedLabelAr: null };
+    const clean = text.trim().toLowerCase();
+    if (clean.includes('just now')) {
+      return { publishedAtMs: now, publishedLabelAr: 'منذ لحظات' };
+    }
+    const match = clean.match(
+      /(\d+)\s*(years?|yrs?|y|months?|mos?|mo|weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/i,
+    );
+    if (!match) return { publishedAtMs: 0, publishedLabelAr: null };
+    const value = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    const HOUR = 3600 * 1000;
+    const DAY = 24 * HOUR;
+    const WEEK = 7 * DAY;
+    const MONTH = 30 * DAY;
+    const YEAR = 365 * DAY;
+
+    if (unit.startsWith('y')) {
+      const label = value === 1 ? 'منذ سنة' : value === 2 ? 'منذ سنتين' : value <= 10 ? `منذ ${value} سنوات` : `منذ ${value} سنة`;
+      return { publishedAtMs: now - value * YEAR, publishedLabelAr: label };
+    }
+    if (unit.startsWith('mo')) {
+      const label = value === 1 ? 'منذ شهر' : value === 2 ? 'منذ شهرين' : value <= 10 ? `منذ ${value} أشهر` : `منذ ${value} شهراً`;
+      return { publishedAtMs: now - value * MONTH, publishedLabelAr: label };
+    }
+    if (unit.startsWith('w')) {
+      const label = value === 1 ? 'منذ أسبوع' : value === 2 ? 'منذ أسبوعين' : value <= 10 ? `منذ ${value} أسابيع` : `منذ ${value} أسبوعاً`;
+      return { publishedAtMs: now - value * WEEK, publishedLabelAr: label };
+    }
+    if (unit.startsWith('d')) {
+      const label = value === 1 ? 'منذ يوم' : value === 2 ? 'منذ يومين' : value <= 10 ? `منذ ${value} أيام` : `منذ ${value} يوماً`;
+      return { publishedAtMs: now - value * DAY, publishedLabelAr: label };
+    }
+    if (unit.startsWith('h')) {
+      const label = value === 1 ? 'منذ ساعة' : value === 2 ? 'منذ ساعتين' : value <= 10 ? `منذ ${value} ساعات` : `منذ ${value} ساعة`;
+      return { publishedAtMs: now - value * HOUR, publishedLabelAr: label };
+    }
+    return { publishedAtMs: now - value * 60 * 1000, publishedLabelAr: 'منذ دقائق' };
+  }
+
+  function compareMoviesNewestFirst(a: FreeMovie, b: FreeMovie): number {
+    const aTime = a.publishedAtMs || 0;
+    const bTime = b.publishedAtMs || 0;
+    if (aTime !== bTime) return bTime - aTime;
+    const aYear = a.year ? Number(a.year) : 0;
+    const bYear = b.year ? Number(b.year) : 0;
+    if (aYear !== bYear) return bYear - aYear;
+    return b.downloads - a.downloads;
+  }
+
   const NON_MOVIE_TITLE_PATTERN =
     /\b(trailer|teaser|making of|behind the scenes|reaction|review|gameplay|podcast|livestream|live stream|marathon|compilation)\b|(اعلان|إعلان|برومو|مراجعة|ملخص|بث مباشر)/i;
 
-  async function verifyYoutubeEmbeddable(videoId: string): Promise<boolean> {
-    const cached = youtubeEmbedCache.get(videoId);
-    if (cached && Date.now() - cached.at < MOVIES_CACHE_TTL) {
-      return cached.ok;
-    }
-    let ok = false;
-    try {
-      const res = await fetch(`https://www.youtube.com/embed/${encodeURIComponent(videoId)}`, {
-        signal: AbortSignal.timeout(4500),
-        headers: { 'User-Agent': YOUTUBE_BROWSER_UA },
-      });
-      if (res.ok) {
-        const html = await res.text();
-        const blocked =
-          /UNPLAYABLE|Playback on other websites has been disabled|Video unavailable|LOGIN_REQUIRED|EMBEDDING_DISABLED|PRIVATE_VIDEO|This video is not available/i.test(
-            html,
-          );
-        ok = !blocked && /ytcfg\.set|"status":"OK"/i.test(html);
-      }
-    } catch {
-      ok = false;
-    }
-    youtubeEmbedCache.set(videoId, { ok, at: Date.now() });
-    return ok;
+  interface RawYtVideoRenderer {
+    videoId?: string;
+    title?: { runs?: Array<{ text?: string }> };
+    lengthText?: { simpleText?: string };
+    viewCountText?: { simpleText?: string };
+    publishedTimeText?: { simpleText?: string };
+    ownerText?: { runs?: Array<{ text?: string }> };
+    detailedMetadataSnippets?: Array<{
+      snippetText?: { runs?: Array<{ text?: string }> };
+    }>;
+  }
+
+  function parseVideoRendererToMovie(v: RawYtVideoRenderer, genreLabelAr: string): FreeMovie | null {
+    if (!v?.videoId || !/^[A-Za-z0-9_-]{11}$/.test(v.videoId)) return null;
+    const title = (v.title?.runs || []).map((r) => r.text || '').join('').trim();
+    if (!title) return null;
+    if (ADULT_PATTERN.test(title) || NON_MOVIE_TITLE_PATTERN.test(title)) return null;
+
+    const durationText = v.lengthText?.simpleText?.trim() || '';
+    const durationSeconds = parseYoutubeDurationSeconds(durationText);
+    // Full-length movies only (40 minutes to 4 hours)
+    if (durationSeconds < 2400 || durationSeconds > 14400) return null;
+
+    const channelName = v.ownerText?.runs?.[0]?.text?.trim() || null;
+    const viewText = v.viewCountText?.simpleText || '';
+    const snippet = (v.detailedMetadataSnippets?.[0]?.snippetText?.runs || [])
+      .map((r) => r.text || '')
+      .join('')
+      .trim()
+      .slice(0, 200);
+    const { publishedAtMs, publishedLabelAr } = parsePublishedTimeEn(v.publishedTimeText?.simpleText);
+
+    return {
+      id: v.videoId,
+      title,
+      year: extractMovieYear(title),
+      description: snippet || null,
+      genre: genreLabelAr,
+      poster: `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`,
+      downloads: parseYoutubeViews(viewText),
+      durationText: durationText || null,
+      channelName,
+      publishedAtMs: publishedAtMs || null,
+      publishedLabelAr,
+    };
   }
 
   async function searchYoutubeRawMovies(
     query: string,
-    acceptLanguage: string,
+    gl: string,
     genreLabelAr: string,
+    maxPages = 1,
   ): Promise<FreeMovie[]> {
-    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
-    const res = await fetch(url, {
-      signal: AbortSignal.timeout(9000),
-      headers: {
-        'User-Agent': YOUTUBE_BROWSER_UA,
-        'Accept-Language': acceptLanguage,
-      },
-    });
-    if (!res.ok) return [];
-    const html = await res.text();
-    const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/);
-    if (!match) return [];
+    const results: FreeMovie[] = [];
+    let continuationToken: string | null = null;
 
-    const data = JSON.parse(match[1]) as {
-      contents?: {
-        twoColumnSearchResultsRenderer?: {
-          primaryContents?: {
-            sectionListRenderer?: {
-              contents?: Array<{
-                itemSectionRenderer?: {
-                  contents?: Array<{
-                    videoRenderer?: {
-                      videoId?: string;
-                      title?: { runs?: Array<{ text?: string }> };
-                      lengthText?: { simpleText?: string };
-                      viewCountText?: { simpleText?: string };
-                      ownerText?: { runs?: Array<{ text?: string }> };
-                      detailedMetadataSnippets?: Array<{
-                        snippetText?: { runs?: Array<{ text?: string }> };
-                      }>;
-                    };
-                  }>;
-                };
-              }>;
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      const bodyPayload = continuationToken
+        ? {
+            context: { client: { clientName: 'WEB', clientVersion: '2.20240529.01.00', hl: 'en', gl } },
+            continuation: continuationToken,
+          }
+        : {
+            context: { client: { clientName: 'WEB', clientVersion: '2.20240529.01.00', hl: 'en', gl } },
+            query,
+            params: 'EgIYAg==', // Duration > 20 minutes
+          };
+
+      const res = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        signal: AbortSignal.timeout(9000),
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': YOUTUBE_BROWSER_UA,
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        body: JSON.stringify(bodyPayload),
+      });
+      if (!res.ok) break;
+
+      const data = (await res.json()) as {
+        contents?: {
+          twoColumnSearchResultsRenderer?: {
+            primaryContents?: {
+              sectionListRenderer?: {
+                contents?: Array<{
+                  itemSectionRenderer?: { contents?: Array<{ videoRenderer?: RawYtVideoRenderer }> };
+                  continuationItemRenderer?: {
+                    continuationEndpoint?: { continuationCommand?: { token?: string } };
+                  };
+                }>;
+              };
             };
           };
         };
+        onResponseReceivedCommands?: Array<{
+          appendContinuationItemsAction?: {
+            continuationItems?: Array<{
+              itemSectionRenderer?: { contents?: Array<{ videoRenderer?: RawYtVideoRenderer }> };
+              continuationItemRenderer?: {
+                continuationEndpoint?: { continuationCommand?: { token?: string } };
+              };
+            }>;
+          };
+        }>;
       };
-    };
 
-    const sections =
-      data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
-    const results: FreeMovie[] = [];
+      const sections =
+        pageIdx === 0
+          ? data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || []
+          : data.onResponseReceivedCommands?.[0]?.appendContinuationItemsAction?.continuationItems || [];
 
-    for (const sec of sections) {
-      for (const item of sec.itemSectionRenderer?.contents || []) {
-        const v = item.videoRenderer;
-        if (!v?.videoId || !/^[A-Za-z0-9_-]{11}$/.test(v.videoId)) continue;
-        const title = (v.title?.runs || []).map((r) => r.text || '').join('').trim();
-        if (!title) continue;
-        if (ADULT_PATTERN.test(title) || NON_MOVIE_TITLE_PATTERN.test(title)) continue;
-
-        const durationText = v.lengthText?.simpleText?.trim() || '';
-        const durationSeconds = parseYoutubeDurationSeconds(durationText);
-        // Full-length movies only (40 minutes to 4 hours)
-        if (durationSeconds < 2400 || durationSeconds > 14400) continue;
-
-        const channelName = v.ownerText?.runs?.[0]?.text?.trim() || null;
-        const viewText = v.viewCountText?.simpleText || '';
-        const snippet = (v.detailedMetadataSnippets?.[0]?.snippetText?.runs || [])
-          .map((r) => r.text || '')
-          .join('')
-          .trim()
-          .slice(0, 200);
-
-        results.push({
-          id: v.videoId,
-          title,
-          year: extractMovieYear(title),
-          description: snippet || null,
-          genre: genreLabelAr,
-          poster: `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`,
-          downloads: parseYoutubeViews(viewText),
-          durationText: durationText || null,
-          channelName,
-        });
+      let nextToken: string | null = null;
+      for (const sec of sections) {
+        if (sec.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token) {
+          nextToken = sec.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+        }
+        for (const item of sec.itemSectionRenderer?.contents || []) {
+          if (!item.videoRenderer) continue;
+          const movie = parseVideoRendererToMovie(item.videoRenderer, genreLabelAr);
+          if (movie) results.push(movie);
+        }
       }
+
+      if (!nextToken) break;
+      continuationToken = nextToken;
     }
 
     return results;
   }
 
   async function loadYoutubeCategoryMovies(lang: YoutubeMovieLang): Promise<FreeMovie[]> {
+    await ensureMoviesDiskCacheLoaded();
     const existing = youtubeCategoryCache.get(lang);
     if (existing && Date.now() - existing.at < MOVIES_CACHE_TTL) {
       return existing.items;
@@ -1312,36 +1791,47 @@ async function startServer() {
 
     const task = (async (): Promise<FreeMovie[]> => {
       const cfg = YOUTUBE_MOVIE_CONFIG[lang];
-      const batches = await Promise.all(
-        cfg.queries.map((q) =>
-          searchYoutubeRawMovies(q, cfg.acceptLanguage, cfg.labelAr).catch(() => []),
-        ),
-      );
-
       const dedup = new Map<string, FreeMovie>();
-      for (const list of batches) {
-        for (const m of list) {
-          if (!dedup.has(m.id)) {
-            dedup.set(m.id, m);
+
+      // Fetch queries gently (concurrency = 2) with up to 2 continuation pages until we have rich pool
+      for (let i = 0; i < cfg.queries.length; i += 2) {
+        if (dedup.size >= 115) break;
+        const pair = cfg.queries.slice(i, i + 2);
+        const batches = await Promise.all(
+          pair.map((q) => searchYoutubeRawMovies(q, cfg.gl, cfg.labelAr, 2).catch(() => [])),
+        );
+        for (const list of batches) {
+          for (const m of list) {
+            if (!dedup.has(m.id)) {
+              dedup.set(m.id, m);
+            }
           }
         }
       }
 
-      const candidates = [...dedup.values()].slice(0, 36);
-      // Verify embeddability in small concurrent batches so every movie plays inside the player
+      // Sort newest-to-oldest first so we verify the newest movies first
+      const candidates = [...dedup.values()].sort(compareMoviesNewestFirst);
       const verified: FreeMovie[] = [];
-      for (let i = 0; i < candidates.length; i += 12) {
+
+      for (let i = 0; i < candidates.length && verified.length < TARGET_MOVIES_PER_CATEGORY; i += 12) {
         const chunk = candidates.slice(i, i + 12);
         const flags = await Promise.all(chunk.map((m) => verifyYoutubeEmbeddable(m.id)));
         for (let j = 0; j < chunk.length; j++) {
-          if (flags[j]) verified.push(chunk[j]);
+          if (flags[j]) {
+            verified.push(chunk[j]);
+            if (verified.length >= TARGET_MOVIES_PER_CATEGORY) break;
+          }
         }
       }
 
-      if (verified.length > 0) {
-        youtubeCategoryCache.set(lang, { items: verified, at: Date.now() });
+      verified.sort(compareMoviesNewestFirst);
+      const finalItems = verified.slice(0, TARGET_MOVIES_PER_CATEGORY);
+
+      if (finalItems.length > 0) {
+        youtubeCategoryCache.set(lang, { items: finalItems, at: Date.now() });
+        saveMoviesDiskCache();
       }
-      return verified;
+      return finalItems;
     })().finally(() => {
       youtubeInflight.delete(lang);
     });
@@ -1350,10 +1840,15 @@ async function startServer() {
     return task;
   }
 
-  // Pre-warm YouTube movies gently in background after server start
+  // Pre-warm YouTube movies gently and sequentially in background after server start
   setTimeout(() => {
-    const langs: YoutubeMovieLang[] = ['arabic', 'american', 'french', 'italian'];
-    Promise.all(langs.map((l) => loadYoutubeCategoryMovies(l).catch(() => []))).catch(() => {});
+    (async () => {
+      const langs: YoutubeMovieLang[] = ['arabic', 'american', 'french', 'italian'];
+      for (const l of langs) {
+        await loadYoutubeCategoryMovies(l).catch(() => []);
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    })().catch(() => {});
   }, 2500);
 
   app.get('/api/movies', async (req: Request, res: Response) => {
@@ -1365,9 +1860,9 @@ async function startServer() {
           : 'all';
       const qRaw = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
       const pageRaw = Number(req.query.page || 1);
-      const limitRaw = Number(req.query.limit || 24);
+      const limitRaw = Number(req.query.limit || 60);
       const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1;
-      const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.floor(limitRaw), 1), 48) : 24;
+      const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.floor(limitRaw), 1), 60) : 60;
 
       let pool: FreeMovie[] = [];
 
@@ -1378,18 +1873,16 @@ async function startServer() {
           loadYoutubeCategoryMovies('french'),
           loadYoutubeCategoryMovies('italian'),
         ]);
-        const lists = [ar, us, fr, it];
-        const maxLen = Math.max(...lists.map((l) => l.length), 0);
         const seen = new Set<string>();
-        for (let idx = 0; idx < maxLen; idx++) {
-          for (const list of lists) {
-            const item = list[idx];
-            if (item && !seen.has(item.id)) {
+        for (const list of [ar, us, fr, it]) {
+          for (const item of list) {
+            if (!seen.has(item.id)) {
               seen.add(item.id);
               pool.push(item);
             }
           }
         }
+        pool.sort(compareMoviesNewestFirst);
       } else {
         pool = await loadYoutubeCategoryMovies(genre);
       }
@@ -1410,8 +1903,9 @@ async function startServer() {
           const cfg = YOUTUBE_MOVIE_CONFIG[targetLang];
           const liveMatches = await searchYoutubeRawMovies(
             `${qRaw} ${cfg.searchSuffix}`,
-            cfg.acceptLanguage,
+            cfg.gl,
             genre === 'all' ? 'أفلام يوتيوب' : cfg.labelAr,
+            1,
           );
           const verifiedLive: FreeMovie[] = [];
           const checks = await Promise.all(
@@ -1424,7 +1918,7 @@ async function startServer() {
           for (const m of [...filteredLocal, ...verifiedLive]) {
             if (!combinedMap.has(m.id)) combinedMap.set(m.id, m);
           }
-          pool = [...combinedMap.values()];
+          pool = [...combinedMap.values()].sort(compareMoviesNewestFirst);
         }
       }
 
@@ -1476,6 +1970,681 @@ async function startServer() {
     } catch (err) {
       console.error('Error resolving YouTube movie:', err instanceof Error ? err.message : err);
       res.status(502).json({ error: 'تعذر تجهيز تشغيل الفيلم.' });
+    }
+  });
+
+  // --- Live Football Match Schedule (Top 5 European + Egyptian + CAF CL + UEFA CL) in Mecca Time (Asia/Riyadh) ---
+  interface TargetLeagueConfig {
+    id: string;
+    nameAr: string;
+    countryAr: string;
+    espnSlug: string | null;
+    matchTitles: string[];
+  }
+
+  const TARGET_MATCH_LEAGUES: TargetLeagueConfig[] = [
+    {
+      id: 'eng',
+      nameAr: 'الدوري الإنجليزي الممتاز',
+      countryAr: 'إنجلترا',
+      espnSlug: 'eng.1',
+      matchTitles: ['الدوري الإنجليزي'],
+    },
+    {
+      id: 'esp',
+      nameAr: 'الدوري الإسباني',
+      countryAr: 'إسبانيا',
+      espnSlug: 'esp.1',
+      matchTitles: ['الدوري الإسباني'],
+    },
+    {
+      id: 'ita',
+      nameAr: 'الدوري الإيطالي',
+      countryAr: 'إيطاليا',
+      espnSlug: 'ita.1',
+      matchTitles: ['الدوري الإيطالي'],
+    },
+    {
+      id: 'ger',
+      nameAr: 'الدوري الألماني',
+      countryAr: 'ألمانيا',
+      espnSlug: 'ger.1',
+      matchTitles: ['الدوري الألماني'],
+    },
+    {
+      id: 'fra',
+      nameAr: 'الدوري الفرنسي',
+      countryAr: 'فرنسا',
+      espnSlug: 'fra.1',
+      matchTitles: ['الدوري الفرنسي'],
+    },
+    {
+      id: 'egy',
+      nameAr: 'الدوري المصري الممتاز',
+      countryAr: 'مصر',
+      espnSlug: null,
+      matchTitles: ['الدوري المصري'],
+    },
+    {
+      id: 'caf_cl',
+      nameAr: 'دوري أبطال أفريقيا',
+      countryAr: 'أفريقيا',
+      espnSlug: 'caf.champions',
+      matchTitles: ['دوري أبطال أفريقيا', 'دوري أبطال إفريقيا'],
+    },
+    {
+      id: 'caf_confed',
+      nameAr: 'كأس الكونفدرالية الإفريقية',
+      countryAr: 'أفريقيا',
+      espnSlug: 'caf.confed',
+      matchTitles: [
+        'كاس الكونفدراليه',
+        'الكونفدراليه الافريقيه',
+        'الكونفيدراليه الافريقيه',
+        'الكونفدراليه',
+        'الكونفيدراليه',
+      ],
+    },
+    {
+      id: 'uefa_cl',
+      nameAr: 'دوري أبطال أوروبا',
+      countryAr: 'أوروبا',
+      espnSlug: 'uefa.champions',
+      matchTitles: ['دوري أبطال أوروبا'],
+    },
+  ];
+
+  const MATCHES_CACHE_TTL_MS = 25 * 1000;
+  const yallakoraDayCache = new Map<string, { matches: FootballMatch[]; at: number }>();
+
+  function getPartsInTz(date: Date, timeZone: string) {
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    const map: Record<string, string> = {};
+    for (const part of fmt.formatToParts(date)) {
+      if (part.type !== 'literal') map[part.type] = part.value;
+    }
+    return {
+      year: Number(map.year),
+      month: Number(map.month),
+      day: Number(map.day),
+      hour: Number(map.hour),
+      minute: Number(map.minute),
+      second: Number(map.second),
+      dateStr: `${map.year}-${map.month}-${map.day}`,
+      timeStr: `${map.hour}:${map.minute}`,
+      timeSecStr: `${map.hour}:${map.minute}:${map.second}`,
+    };
+  }
+
+  function cairoDateTimeToUtcMs(year: number, month: number, day: number, hour: number, minute: number): number {
+    const approxUtc = Date.UTC(year, month - 1, day, hour, minute, 0);
+    const cairoSeen = getPartsInTz(new Date(approxUtc), 'Africa/Cairo');
+    const cairoAsUtc = Date.UTC(cairoSeen.year, cairoSeen.month - 1, cairoSeen.day, cairoSeen.hour, cairoSeen.minute, 0);
+    const offsetMs = cairoAsUtc - approxUtc;
+    return approxUtc - offsetMs;
+  }
+
+  function formatUtcMsInMecca(utcMs: number): {
+    meccaDate: string;
+    meccaTime: string;
+    meccaTime12Ar: string;
+  } {
+    const p = getPartsInTz(new Date(utcMs), 'Asia/Riyadh');
+    const h24 = p.hour;
+    const period = h24 >= 12 ? 'م' : 'ص';
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    const h12Str = String(h12).padStart(2, '0');
+    const minStr = String(p.minute).padStart(2, '0');
+    return {
+      meccaDate: p.dateStr,
+      meccaTime: p.timeStr,
+      meccaTime12Ar: `${h12Str}:${minStr} ${period}`,
+    };
+  }
+
+  function shiftIsoDate(isoDate: string, deltaDays: number): string {
+    const [y, m, d] = isoDate.split('-').map(Number);
+    const ms = Date.UTC(y, m - 1, d + deltaDays, 12, 0, 0);
+    const dt = new Date(ms);
+    return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+  }
+
+  function decodeHtmlEntities(str: string): string {
+    return str
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&nbsp;/g, ' ')
+      .trim();
+  }
+
+  function normalizeLogoUrl(raw: string | undefined): string | null {
+    if (!raw) return null;
+    const cleaned = decodeHtmlEntities(raw).replace(/\\/g, '/').trim();
+    if (!isSafeHttpUrl(cleaned)) return null;
+    if (cleaned.includes('YK-Generic-team-logo')) return null;
+    return cleaned;
+  }
+
+  function normalizeArabicMatchTitle(raw: string): string {
+    return raw
+      .replace(/[\u064B-\u065F]/g, '')
+      .replace(/[أإآ]/g, 'ا')
+      .replace(/ى/g, 'ي')
+      .replace(/ة/g, 'ه')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function matchTournamentConfig(rawTitle: string): TargetLeagueConfig | null {
+    const normalized = normalizeArabicMatchTitle(rawTitle);
+    for (const cfg of TARGET_MATCH_LEAGUES) {
+      if (cfg.matchTitles.some((t) => normalized.includes(normalizeArabicMatchTitle(t)))) {
+        return cfg;
+      }
+    }
+    return null;
+  }
+
+  async function fetchYallakoraDay(isoDate: string, force = false): Promise<FootballMatch[]> {
+    const cached = yallakoraDayCache.get(isoDate);
+    if (!force && cached && Date.now() - cached.at < MATCHES_CACHE_TTL_MS) {
+      return cached.matches;
+    }
+
+    const [year, month, day] = isoDate.split('-').map(Number);
+    const ykDate = `${month}/${day}/${year}`;
+    const url = `https://www.yallakora.com/Match-Center?date=${ykDate}`;
+
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(8500),
+      headers: {
+        'User-Agent': YOUTUBE_BROWSER_UA,
+        'Accept-Language': 'ar,en;q=0.8',
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`Yallakora HTTP ${res.status}`);
+    }
+
+    const html = await res.text();
+    const cards = html.split(/<div[^>]*class="[^"]*matchCard[^"]*"[^>]*>/).slice(1);
+    const parsed: FootballMatch[] = [];
+
+    for (const card of cards) {
+      const tourTitleRaw = card.match(/<div class="title">[\s\S]*?<h2[^>]*>([\s\S]*?)<\/h2>/)?.[1];
+      if (!tourTitleRaw) continue;
+      const tourTitle = decodeHtmlEntities(tourTitleRaw.replace(/<[^>]+>/g, ''));
+      const cfg = matchTournamentConfig(tourTitle);
+      if (!cfg) continue;
+
+      const leagueLogo = normalizeLogoUrl(
+        card.match(/<div class="title">[\s\S]*?<img[^>]*src="([^"]+)"/)?.[1],
+      );
+
+      const itemRegex = /<div[^>]*class="item\s+(now|future|finish)[^"]*"[^>]*>([\s\S]*?)(?=<div[^>]*class="item\s+(?:now|future|finish)|<\/div>\s*<\/div>\s*(?:<div[^>]*class="[^"]*matchCard|<section|$))/g;
+      const itemChunks = card.split(/<div(?=[^>]*class="item\s+(?:now|future|finish)[^"]*")/);
+      void itemRegex;
+
+      for (let i = 1; i < itemChunks.length; i++) {
+        const block = itemChunks[i];
+        const tagHeader = block.slice(0, block.indexOf('>'));
+        const stateToken = tagHeader.match(/\b(now|future|finish)\b/)?.[1] || 'future';
+        const matchIdAttr = tagHeader.match(/liveScoreMatchId="([^"]+)"/)?.[1];
+
+        const teamA = decodeHtmlEntities(
+          block.match(/class="teams teamA"[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1]?.replace(/<[^>]+>/g, '') || '',
+        );
+        const teamB = decodeHtmlEntities(
+          block.match(/class="teams teamB"[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1]?.replace(/<[^>]+>/g, '') || '',
+        );
+        if (!teamA || !teamB) continue;
+
+        const logoA = normalizeLogoUrl(
+          block.match(/class="teams teamA"[\s\S]*?<img[^>]*src="([^"]+)"/)?.[1],
+        );
+        const logoB = normalizeLogoUrl(
+          block.match(/class="teams teamB"[\s\S]*?<img[^>]*src="([^"]+)"/)?.[1],
+        );
+
+        const scores = [...block.matchAll(/class="score"[^>]*>([\s\S]*?)<\/span>/g)].map((m) =>
+          m[1].replace(/<[^>]+>/g, '').trim(),
+        );
+        const parseScoreVal = (s: string | undefined): number | null => {
+          if (!s || s === '-') return null;
+          const n = Number(s);
+          return Number.isFinite(n) ? n : null;
+        };
+
+        const rawTime = block.match(/class="time"[^>]*>([\s\S]*?)<\/span>/)?.[1]?.trim() || '00:00';
+        const [hhRaw, mmRaw] = rawTime.split(':').map(Number);
+        const hour = Number.isFinite(hhRaw) ? hhRaw : 0;
+        const minute = Number.isFinite(mmRaw) ? mmRaw : 0;
+
+        const utcMs = cairoDateTimeToUtcMs(year, month, day, hour, minute);
+        const { meccaDate, meccaTime, meccaTime12Ar } = formatUtcMsInMecca(utcMs);
+
+        const statusRaw = decodeHtmlEntities(
+          block.match(/class="matchStatus"[^>]*>[\s\S]*?<span>([\s\S]*?)<\/span>/)?.[1]?.replace(/<[^>]+>/g, '') || '',
+        );
+        const roundRaw = decodeHtmlEntities(
+          block.match(/class="date"[^>]*>([\s\S]*?)<\/div>/)?.[1]?.replace(/<[^>]+>/g, '') || '',
+        );
+        const channelRaw = decodeHtmlEntities(
+          block.match(/class="channel[^"]*"[^>]*>([\s\S]*?)<\/div>/)?.[1]?.replace(/<[^>]+>/g, '') || '',
+        );
+
+        let status: MatchState =
+          stateToken === 'now' ? 'live' : stateToken === 'finish' ? 'finished' : 'upcoming';
+        if (/مؤجل|تأجيل|ملغ/.test(statusRaw)) {
+          status = 'postponed';
+        }
+
+        const id = matchIdAttr || crypto.createHash('sha1').update(`${cfg.id}:${isoDate}:${teamA}:${teamB}`).digest('hex').slice(0, 12);
+
+        parsed.push({
+          id,
+          leagueId: cfg.id,
+          leagueNameAr: cfg.nameAr,
+          leagueLogo,
+          round: roundRaw || null,
+          status,
+          statusText: statusRaw || (status === 'live' ? 'مباشر' : status === 'finished' ? 'انتهت' : 'لم تبدأ'),
+          kickoffUtcIso: new Date(utcMs).toISOString(),
+          meccaDate,
+          meccaTime,
+          meccaTime12Ar,
+          channel: channelRaw || null,
+          home: {
+            name: teamA,
+            logo: logoA,
+            score: parseScoreVal(scores[0]),
+          },
+          away: {
+            name: teamB,
+            logo: logoB,
+            score: parseScoreVal(scores[1]),
+          },
+        });
+      }
+    }
+
+    yallakoraDayCache.set(isoDate, { matches: parsed, at: Date.now() });
+    return parsed;
+  }
+
+  async function fetchEspnFallbackForDates(meccaDates: string[]): Promise<FootballMatch[]> {
+    const dateSet = new Set(meccaDates);
+    const out: FootballMatch[] = [];
+    const espnLeagues = TARGET_MATCH_LEAGUES.filter((l) => l.espnSlug);
+    const compactDates = meccaDates.map((d) => d.replace(/-/g, ''));
+    const espnRange =
+      compactDates.length > 1
+        ? `${compactDates[0]}-${compactDates[compactDates.length - 1]}`
+        : compactDates[0];
+
+    await Promise.all(
+      espnLeagues.map(async (cfg) => {
+        try {
+          const res = await fetch(
+            `https://site.api.espn.com/apis/site/v2/sports/soccer/${cfg.espnSlug}/scoreboard?dates=${espnRange}`,
+            { signal: AbortSignal.timeout(7000) },
+          );
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            leagues?: Array<{ logos?: Array<{ href?: string }> }>;
+            events?: Array<{
+              id?: string;
+              date?: string;
+              status?: {
+                displayClock?: string;
+                type?: { state?: string; shortDetail?: string; completed?: boolean };
+              };
+              competitions?: Array<{
+                broadcasts?: Array<{ names?: string[] }>;
+                geoBroadcasts?: Array<{ media?: { shortName?: string } }>;
+                competitors?: Array<{
+                  homeAway?: string;
+                  score?: string;
+                  team?: { displayName?: string; shortDisplayName?: string; logo?: string };
+                }>;
+              }>;
+            }>;
+          };
+          const leagueLogo = data.leagues?.[0]?.logos?.[0]?.href || null;
+
+          for (const ev of data.events || []) {
+            if (!ev.id || !ev.date) continue;
+            const utcMs = Date.parse(ev.date);
+            if (!Number.isFinite(utcMs)) continue;
+            const { meccaDate, meccaTime, meccaTime12Ar } = formatUtcMsInMecca(utcMs);
+            if (!dateSet.has(meccaDate)) continue;
+
+            const comp = ev.competitions?.[0];
+            const homeC = comp?.competitors?.find((c) => c.homeAway === 'home');
+            const awayC = comp?.competitors?.find((c) => c.homeAway === 'away');
+            if (!homeC?.team || !awayC?.team) continue;
+
+            const rawState = ev.status?.type?.state || 'pre';
+            const status: MatchState =
+              rawState === 'in' ? 'live' : rawState === 'post' ? 'finished' : 'upcoming';
+            const detail = ev.status?.type?.shortDetail || '';
+            const statusText =
+              status === 'live'
+                ? detail || 'مباشر الآن'
+                : status === 'finished'
+                  ? 'انتهت'
+                  : 'لم تبدأ';
+
+            const parseS = (v: string | undefined) => {
+              if (status === 'upcoming' || v === undefined) return null;
+              const n = Number(v);
+              return Number.isFinite(n) ? n : null;
+            };
+
+            const espnChannel =
+              comp?.broadcasts?.[0]?.names?.[0]?.trim() ||
+              comp?.geoBroadcasts?.[0]?.media?.shortName?.trim() ||
+              null;
+
+            out.push({
+              id: `espn_${ev.id}`,
+              leagueId: cfg.id,
+              leagueNameAr: cfg.nameAr,
+              leagueLogo,
+              round: null,
+              status,
+              statusText,
+              kickoffUtcIso: new Date(utcMs).toISOString(),
+              meccaDate,
+              meccaTime,
+              meccaTime12Ar,
+              channel: espnChannel,
+              home: {
+                name: homeC.team.shortDisplayName || homeC.team.displayName || '',
+                logo: homeC.team.logo || null,
+                score: parseS(homeC.score),
+              },
+              away: {
+                name: awayC.team.shortDisplayName || awayC.team.displayName || '',
+                logo: awayC.team.logo || null,
+                score: parseS(awayC.score),
+              },
+            });
+          }
+        } catch {
+          // Ignore single-league ESPN failure
+        }
+      }),
+    );
+
+    return out;
+  }
+
+  function normalizeBroadcastText(raw: string): string {
+    let s = raw
+      .toLowerCase()
+      .replace(/[\u064B-\u065F]/g, '')
+      .replace(/[أإآ]/g, 'ا')
+      .replace(/ى/g, 'ي')
+      .replace(/ة/g, 'ه');
+
+    // Convert Arabic-Indic digits to ASCII digits
+    s = s.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+
+    const replacements: Array<[RegExp, string]> = [
+      [/بي ان سبورتس|بي ان سبورت|بين سبورتس|بين سبورت/g, 'bein sports'],
+      [/بى ان سبورتس|بى ان سبورت/g, 'bein sports'],
+      [/beinsports/g, 'bein sports'],
+      [/اكسترا/g, 'xtra'],
+      [/الاخباريه/g, 'news'],
+      [/بريميوم/g, 'premium'],
+      [/اون تايم سبورتس|اون تايم سبورت|اون سبورتس|اون سبورت/g, 'ontime sports'],
+      [/ابو ظبي الرياضيه|ابوظبي الرياضيه/g, 'abu dhabi sports'],
+      [/دبي الرياضيه/g, 'dubai sports'],
+      [/الشارقه الرياضيه/g, 'sharjah sports'],
+      [/العراقيه الرياضيه/g, 'al iraqia sport'],
+      [/عمان الرياضيه/g, 'oman sports'],
+      [/البحرين الرياضيه/g, 'bahrain sports'],
+      [/الكويت الرياضيه/g, 'ktv sport'],
+      [/الاردن الرياضيه|الاردنيه الرياضيه/g, 'jordan sport'],
+      [/الرياضيه المغربيه|المغربيه الرياضيه|قناه الرياضيه/g, 'arryadia'],
+      [/السعوديه الرياضيه|الرياضيه السعوديه/g, 'ksa sports'],
+      [/اس اس سي/g, 'ssc'],
+      [/الكاس/g, 'alkass'],
+      [/ام بي سي مصر/g, 'mbc masr'],
+      [/ام بي سي/g, 'mbc'],
+      [/يوروسبورت/g, 'eurosport'],
+      [/فوكس سبورتس|فوكس سبورت/g, 'fox sports'],
+      [/سي بي اس سبورتس|سي بي اس/g, 'cbs sports'],
+      [/سكاي سبورتس|سكاي سبورت/g, 'sky sports'],
+      [/دازن/g, 'dazn'],
+      [/\bsport\b/g, 'sports'],
+      [/\b(hd|sd|fhd|uhd|4k|tv|channel|app|live|canli|yayini|قناه|تطبيق|مباشر|مباراه)\b/g, ' '],
+    ];
+
+    for (const [re, target] of replacements) {
+      s = s.replace(re, ` ${target} `);
+    }
+
+    return s.replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function extractChannelNumbers(norm: string): string[] {
+    return norm.match(/\b\d{1,2}\b/g) || [];
+  }
+
+  function matchSingleBroadcastCandidate(
+    segment: string,
+    store: CatalogStore,
+  ): TvChannel | null {
+    const normQuery = normalizeBroadcastText(segment);
+    if (!normQuery || normQuery.length < 3) return null;
+
+    const queryTokens = normQuery.split(' ').filter((t) => t.length >= 2 || /^\d+$/.test(t));
+    if (queryTokens.length === 0) return null;
+    const queryNums = extractChannelNumbers(normQuery);
+
+    let bestChannel: TvChannel | null = null;
+    let bestScore = 0;
+
+    for (const ch of store.channels) {
+      const candidateNames = [ch.name, ...ch.altNames];
+      for (const candRaw of candidateNames) {
+        const normCand = normalizeBroadcastText(candRaw);
+        if (!normCand) continue;
+
+        const candNums = extractChannelNumbers(normCand);
+        // Prevent numbered broadcast channels (e.g., beIN SPORTS 4) from matching wrong numbered/XTRA channels
+        if (queryNums.length > 0) {
+          const allMatch = queryNums.every((n) => candNums.includes(n));
+          if (!allMatch) continue;
+        } else if (candNums.length > 0) {
+          // If query has no number (e.g., beIN SPORTS XTRA), avoid matching a different numbered edition unless it's main channel 1
+          if (!candNums.every((n) => n === '1')) continue;
+        }
+
+        if (normQuery === normCand) {
+          return ch;
+        }
+
+        const candTokens = normCand.split(' ').filter((t) => t.length >= 2 || /^\d+$/.test(t));
+        if (candTokens.length === 0) continue;
+
+        const candSet = new Set(candTokens);
+        const common = queryTokens.filter((t) => candSet.has(t));
+        if (common.length === 0) continue;
+
+        const coverageQuery = common.length / queryTokens.length;
+        const coverageCand = common.length / candTokens.length;
+
+        // Require all query tokens to match candidate (or high symmetric overlap)
+        if (coverageQuery === 1 && coverageCand >= 0.6) {
+          const score = 100 + coverageCand * 20 + (ch.streams[0]?.isHttps ? 5 : 0);
+          if (score > bestScore) {
+            bestScore = score;
+            bestChannel = ch;
+          }
+        }
+      }
+    }
+
+    return bestChannel;
+  }
+
+  function resolveMatchedBroadcastChannel(
+    rawChannelText: string | null,
+    store: CatalogStore | null,
+  ): MatchedBroadcastChannel | null {
+    if (!rawChannelText || !store) return null;
+    const segments = rawChannelText
+      .split(/[/,|،+&]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const seg of segments) {
+      const matched = matchSingleBroadcastCandidate(seg, store);
+      if (matched) {
+        const streamUrl = matched.streams[0]?.url || null;
+        return {
+          id: matched.id,
+          name: matched.name,
+          logo: matched.logo,
+          countryFlag: matched.countryFlag,
+          streamUrl,
+          isYoutube: Boolean(streamUrl && streamUrl.startsWith('https://www.youtube.com/embed/')),
+          appHref: `/?channel=${encodeURIComponent(matched.id)}`,
+        };
+      }
+    }
+    return null;
+  }
+
+  app.get('/api/matches', async (req: Request, res: Response) => {
+    try {
+      const now = new Date();
+      const meccaNow = getPartsInTz(now, 'Asia/Riyadh');
+      const requestedDateRaw = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const dateMecca = /^\d{4}-\d{2}-\d{2}$/.test(requestedDateRaw)
+        ? requestedDateRaw
+        : meccaNow.dateStr;
+      const range: 'day' | 'week' = req.query.range === 'week' ? 'week' : 'day';
+      const leagueFilter = typeof req.query.league === 'string' ? req.query.league.trim() : 'all';
+      const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : 'all';
+      const qFilter = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80).toLowerCase() : '';
+      const forceRefresh = req.query.force === 'true';
+
+      const targetMeccaDates =
+        range === 'week'
+          ? [0, 1, 2, 3].map((d) => shiftIsoDate(dateMecca, d))
+          : [dateMecca];
+      const targetMeccaSet = new Set(targetMeccaDates);
+
+      // Fetch covering Cairo dates (including previous Cairo day for matches crossing midnight UTC+2 -> UTC+3)
+      const cairoDatesToFetch = new Set<string>();
+      for (const md of targetMeccaDates) {
+        cairoDatesToFetch.add(shiftIsoDate(md, -1));
+        cairoDatesToFetch.add(md);
+      }
+
+      let rawMatches: FootballMatch[] = [];
+      try {
+        const batches = await Promise.all(
+          [...cairoDatesToFetch].map((cd) => fetchYallakoraDay(cd, forceRefresh).catch(() => [])),
+        );
+        const dedup = new Map<string, FootballMatch>();
+        for (const list of batches) {
+          for (const m of list) {
+            if (targetMeccaSet.has(m.meccaDate) && !dedup.has(m.id)) {
+              dedup.set(m.id, m);
+            }
+          }
+        }
+        rawMatches = [...dedup.values()];
+      } catch {
+        rawMatches = [];
+      }
+
+      // Automatic ESPN fallback if primary source returned empty across a full week check
+      if (rawMatches.length === 0) {
+        rawMatches = await fetchEspnFallbackForDates(targetMeccaDates);
+      }
+
+      // Sort chronologically by kickoff time
+      rawMatches.sort((a, b) => a.kickoffUtcIso.localeCompare(b.kickoffUtcIso));
+
+      // Compute per-league metadata across the full day/week before narrowing to single league filter
+      const leagueMetaMap = new Map<string, MatchLeagueMeta>();
+      for (const cfg of TARGET_MATCH_LEAGUES) {
+        leagueMetaMap.set(cfg.id, {
+          id: cfg.id,
+          nameAr: cfg.nameAr,
+          countryAr: cfg.countryAr,
+          matchCount: 0,
+          liveCount: 0,
+        });
+      }
+      for (const m of rawMatches) {
+        const entry = leagueMetaMap.get(m.leagueId);
+        if (entry) {
+          entry.matchCount++;
+          if (m.status === 'live') entry.liveCount++;
+        }
+      }
+
+      let filtered = rawMatches;
+      if (leagueFilter && leagueFilter !== 'all') {
+        filtered = filtered.filter((m) => m.leagueId === leagueFilter);
+      }
+      if (statusFilter === 'live' || statusFilter === 'upcoming' || statusFilter === 'finished') {
+        filtered = filtered.filter((m) => m.status === statusFilter);
+      }
+      if (qFilter) {
+        filtered = filtered.filter(
+          (m) =>
+            m.home.name.toLowerCase().includes(qFilter) ||
+            m.away.name.toLowerCase().includes(qFilter) ||
+            m.leagueNameAr.toLowerCase().includes(qFilter) ||
+            (m.channel && m.channel.toLowerCase().includes(qFilter)),
+        );
+      }
+
+      const store =
+        cachedCatalog ||
+        (await Promise.race([
+          loadCatalog().catch(() => null),
+          new Promise<null>((r) => setTimeout(() => r(null), 2500)),
+        ]));
+
+      const enrichedItems = filtered.map((m) => ({
+        ...m,
+        matchedChannel: resolveMatchedBroadcastChannel(m.channel, store),
+      }));
+
+      const payload: MatchesResponse = {
+        dateMecca,
+        range,
+        serverTimeMecca: meccaNow.timeSecStr,
+        leagues: [...leagueMetaMap.values()],
+        items: enrichedItems,
+        total: enrichedItems.length,
+        updatedAt: new Date().toISOString(),
+      };
+      res.json(payload);
+    } catch (err) {
+      console.error('Error loading matches:', err instanceof Error ? err.message : err);
+      res.status(502).json({ error: 'تعذر تحميل مواعيد المباريات حالياً.' });
     }
   });
 
@@ -1557,6 +2726,8 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
@@ -1566,13 +2737,19 @@ async function startServer() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        ws: { server: httpServer },
+        watch: null,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
 }

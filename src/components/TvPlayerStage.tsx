@@ -83,17 +83,24 @@ export function TvPlayerStage({
 
   const activeStream = channel ? channel.streams[streamIndex] || channel.streams[0] : null;
   const isMovieMode = Boolean(activeMovie);
-  const isYoutubeMovie = Boolean(activeMovie && isYoutubeEmbedUrl(activeMovie.stream.streamUrl));
+  const activeYoutubeUrl =
+    activeMovie && isYoutubeEmbedUrl(activeMovie.stream.streamUrl)
+      ? activeMovie.stream.streamUrl
+      : !activeMovie && activeStream && isYoutubeEmbedUrl(activeStream.url)
+        ? activeStream.url
+        : null;
+  const isYoutubePlayback = Boolean(activeYoutubeUrl);
+  const isYoutubeMovie = Boolean(activeMovie && isYoutubePlayback);
   const hasMedia = Boolean(activeMovie || (channel && activeStream));
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !hasMedia || isYoutubeMovie) {
+    if (!video || !hasMedia || isYoutubePlayback) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
-      setPlaybackState(isYoutubeMovie ? 'playing' : 'idle');
+      setPlaybackState(isYoutubePlayback ? 'playing' : 'idle');
       return;
     }
 
@@ -227,7 +234,7 @@ export function TvPlayerStage({
       video.removeAttribute('src');
       video.load();
     };
-  }, [channel?.id, activeStream?.id, isYoutubeMovie, useProxy, retrySeed]);
+  }, [channel?.id, activeStream?.id, isYoutubePlayback, useProxy, retrySeed]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -329,11 +336,11 @@ export function TvPlayerStage({
               </div>
             </div>
           </div>
-        ) : isYoutubeMovie && activeMovie ? (
+        ) : isYoutubePlayback && activeYoutubeUrl ? (
           <iframe
-            key={activeMovie.movie.id}
-            src={activeMovie.stream.streamUrl}
-            title={activeMovie.movie.title}
+            key={activeYoutubeUrl}
+            src={activeYoutubeUrl}
+            title={activeMovie ? activeMovie.movie.title : channel?.name || 'بث مباشر'}
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
             allowFullScreen
             className="h-full w-full border-0 bg-black"
@@ -456,12 +463,17 @@ export function TvPlayerStage({
                         <span>{activeMovie.movie.channelName}</span>
                       </>
                     )}
-                    {activeMovie.movie.year && (
+                    {activeMovie.movie.publishedLabelAr ? (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{activeMovie.movie.publishedLabelAr}</span>
+                      </>
+                    ) : activeMovie.movie.year ? (
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{activeMovie.movie.year}</span>
                       </>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               </div>
@@ -545,43 +557,47 @@ export function TvPlayerStage({
               </div>
             ) : (
             <div className="flex items-center gap-2 shrink-0 flex-wrap">
-              <button
-                type="button"
-                onClick={togglePlay}
-                aria-label={playbackState === 'playing' ? 'إيقاف مؤقت' : 'تشغيل'}
-                className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white transition-colors cursor-pointer"
-              >
-                {playbackState === 'playing' ? (
-                  <Pause className="w-4 h-4" />
-                ) : (
-                  <Play className="w-4 h-4" />
-                )}
-              </button>
+              {!isYoutubePlayback && (
+                <>
+                  <button
+                    type="button"
+                    onClick={togglePlay}
+                    aria-label={playbackState === 'playing' ? 'إيقاف مؤقت' : 'تشغيل'}
+                    className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white transition-colors cursor-pointer"
+                  >
+                    {playbackState === 'playing' ? (
+                      <Pause className="w-4 h-4" />
+                    ) : (
+                      <Play className="w-4 h-4" />
+                    )}
+                  </button>
 
-              <div className="flex items-center gap-1.5 bg-white/[0.04] border border-white/[0.06] rounded-lg px-2 py-1">
-                <button
-                  type="button"
-                  onClick={toggleMute}
-                  aria-label={isMuted ? 'إلغاء كتم الصوت' : 'كتم الصوت'}
-                  className="p-1 text-slate-300 hover:text-white transition-colors cursor-pointer"
-                >
-                  {isMuted || volume === 0 ? (
-                    <VolumeX className="w-4 h-4" />
-                  ) : (
-                    <Volume2 className="w-4 h-4" />
-                  )}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={isMuted ? 0 : volume}
-                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                  aria-label="مستوى الصوت"
-                  className="w-16 accent-amber-500 cursor-pointer"
-                />
-              </div>
+                  <div className="flex items-center gap-1.5 bg-white/[0.04] border border-white/[0.06] rounded-lg px-2 py-1">
+                    <button
+                      type="button"
+                      onClick={toggleMute}
+                      aria-label={isMuted ? 'إلغاء كتم الصوت' : 'كتم الصوت'}
+                      className="p-1 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                    >
+                      {isMuted || volume === 0 ? (
+                        <VolumeX className="w-4 h-4" />
+                      ) : (
+                        <Volume2 className="w-4 h-4" />
+                      )}
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={isMuted ? 0 : volume}
+                      onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                      aria-label="مستوى الصوت"
+                      className="w-16 accent-amber-500 cursor-pointer"
+                    />
+                  </div>
+                </>
+              )}
 
               {!isMovieMode && channel && (
                 <>
@@ -621,7 +637,7 @@ export function TvPlayerStage({
                 </>
               )}
 
-              {document.pictureInPictureEnabled && (
+              {!isYoutubePlayback && document.pictureInPictureEnabled && (
                 <button
                   type="button"
                   onClick={togglePip}

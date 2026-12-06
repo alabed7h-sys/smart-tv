@@ -67,6 +67,8 @@ export interface FreeMovie {
   downloads: number;
   durationText?: string | null;
   channelName?: string | null;
+  publishedAtMs?: number | null;
+  publishedLabelAr?: string | null;
 }
 
 export interface MoviesResponse {
@@ -83,3 +85,56 @@ export interface MovieStreamInfo {
   quality: string | null;
 }
 
+export type MatchState = 'live' | 'upcoming' | 'finished' | 'postponed';
+
+export interface MatchTeam {
+  name: string;
+  logo: string | null;
+  score: number | null;
+}
+
+export interface MatchedBroadcastChannel {
+  id: string;
+  name: string;
+  logo: string | null;
+  countryFlag: string;
+  streamUrl: string | null;
+  isYoutube: boolean;
+  appHref: string;
+}
+
+export interface FootballMatch {
+  id: string;
+  leagueId: string;
+  leagueNameAr: string;
+  leagueLogo: string | null;
+  round: string | null;
+  status: MatchState;
+  statusText: string;
+  kickoffUtcIso: string;
+  meccaDate: string;
+  meccaTime: string;
+  meccaTime12Ar: string;
+  channel: string | null;
+  matchedChannel?: MatchedBroadcastChannel | null;
+  home: MatchTeam;
+  away: MatchTeam;
+}
+
+export interface MatchLeagueMeta {
+  id: string;
+  nameAr: string;
+  countryAr: string;
+  matchCount: number;
+  liveCount: number;
+}
+
+export interface MatchesResponse {
+  dateMecca: string;
+  range: 'day' | 'week';
+  serverTimeMecca: string;
+  leagues: MatchLeagueMeta[];
+  items: FootballMatch[];
+  total: number;
+  updatedAt: string;
+}
