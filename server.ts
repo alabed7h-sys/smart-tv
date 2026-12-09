@@ -11,7 +11,18 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { registerXtreamRoutes } from './src/server/xtream.ts';
-import { ARAB_COUNTRY_CODES, getCategoryNameAr, getCountryNameAr } from './src/data/translations.ts';
+import {
+  ARAB_COUNTRY_CODES,
+  ARAB_SUBREGIONS,
+  CHANNEL_PACKAGES,
+  CONTINENT_DEFINITIONS,
+  LANGUAGE_DEFINITIONS,
+  getArabRegionCodes,
+  getCategoryNameAr,
+  getContinentForCountry,
+  getCountryNameAr,
+  mapIso3ToLanguageCode,
+} from './src/data/translations.ts';
 import type {
   CatalogMeta,
   ChannelsResponse,
@@ -25,9 +36,12 @@ import type {
   MoviesResponse,
   MovieStreamInfo,
   StreamSource,
+  TvArabRegion,
   TvCategory,
   TvChannel,
+  TvContinent,
   TvCountry,
+  TvLanguageMeta,
 } from './src/types/tv.ts';
 
 dnsSync.setDefaultResultOrder('ipv4first');
@@ -132,8 +146,6 @@ const ADULT_PATTERN = /\b(xxx|nsfw|porn|erotic|playboy|hustler|brazzers|dorcel|s
 const MOVIES_CLIPS_CATEGORIES = new Set(['movies', 'series', 'classic', 'comedy', 'entertainment', 'animation']);
 const MOVIES_CLIPS_PATTERN = /\b(movie|movies|cinema|film|films|clips|series|vod|box\s?office|mbc\s?2|mbc\s?max|mbc\s?action|rotana\s?cinema|aflam|zee\s?aflam)\b|(أفلام|افلام|سينما|مسلسلات|مقاطع)/i;
 
-const BEIN_CHANNEL_PATTERN = /\bbein\s*sports?\b|^bein(?:\b|\d)/i;
-
 const PREMIER_LEAGUE_FREE_CHANNEL_IDS = new Set([
   'CBCSport.az',
   'AzTV.az',
@@ -152,17 +164,55 @@ const PREMIER_LEAGUE_FREE_CHANNEL_IDS = new Set([
   'SkySportsNews.uk',
 ]);
 
-const PRIORITY_CATEGORY_ORDER = [
-  'sport',
-  'bein_sports',
-  'premier_league_free',
-];
+const PRIORITY_CATEGORY_ORDER = ['sport'];
+
+const PACKAGE_SOURCE_MAP = new Map<string, Set<string>>(
+  CHANNEL_PACKAGES.map((pkg) => [pkg.id, new Set(pkg.sourceCategories)]),
+);
+
+function detectChannelLanguages(
+  name: string,
+  altNames: string[],
+  countryCode: string,
+  rawCountry?: RawCountry,
+  isExtractedSport = false,
+): string[] {
+  const langs = new Set<string>();
+  const combinedText = `${name} ${altNames.join(' ')}`;
+
+  if (
+    ARAB_COUNTRY_CODES.has(countryCode) ||
+    /[\u0600-\u06FF]/.test(combinedText) ||
+    /\(عربي\)|\barabic\b/i.test(combinedText)
+  ) {
+    langs.add('ar');
+  }
+  if (/\(إنجليزي\)|\benglish\b/i.test(combinedText)) {
+    langs.add('en');
+  }
+  if (/\(فرنسي\)|\bfrench\b|\bfrançais\b/i.test(combinedText)) {
+    langs.add('fr');
+  }
+  if (/\(تركي\)|\bturkish\b|\btürk/i.test(combinedText)) {
+    langs.add('tr');
+  }
+
+  if (rawCountry?.languages) {
+    for (const iso3 of rawCountry.languages) {
+      const mapped = mapIso3ToLanguageCode(iso3);
+      if (mapped) langs.add(mapped);
+    }
+  }
+
+  if (isExtractedSport && langs.size === 0) {
+    langs.add('ar');
+  }
+
+  return Array.from(langs);
+}
 
 function getCategoryFallbackNameEn(id: string): string {
   if (id === 'sport') return 'sport';
-  if (id === 'bein_sports') return 'beIN Sports';
-  if (id === 'premier_league_free') return 'Premier League (Free)';
-  if (id === 'geo_restricted') return 'Geo-Restricted';
   return id;
 }
 
@@ -215,6 +265,63 @@ function isAdultChannel(name: string, categories: string[], isNsfwFlag?: boolean
   if (isNsfwFlag) return true;
   if (categories.some((c) => c === 'xxx' || c === 'skoly')) return true;
   return ADULT_PATTERN.test(`${name} ${categories.join(' ')}`);
+}
+
+const CHRISTIAN_NETWORK_EXPLICIT_PATTERN =
+  /\b(christian|catholic|catolic|cat[oó]lic[ao]?|evangelic|evang[eé]l|pentecost|adventist|baptist|lutheran|methodist|presbyterian|orthodox|anglican|protestant|gospel|jes[uú]s|christ|cristo|cristian[ao]?|iglesia|[eé]glise|eglise|chiesa|kirche|igreja|church|biblia|bible|ewtn|tbn|tbnpacific|tbnuk|tbnarmenia|tbnukraine|daystar|3abn|hope\s*channel|hope4life|betterlife|vidamejor|god\s*tv|godstands|godhouse|sonlife|cbn|ucb|shalom\s*world|shalomtv|bethel|enlace|esne|elsembrador|vatican|telepace|tv\s*maria|tvmaria|redevida|pai\s*eterno|aparecida|can[cç][aã]o\s*nova|tv\s*universal|unife|templodesalomao|tv\s*mana|tvmana|lourdes|maranatha|purapalabra|teleadoracion|nuevotiempo|novo\s*tempo|esperanza|angelus|miracle|cruzada|ministry|ministries|prophetic|yeshua|yeshoua|yadah|emmanuel\s*tv|ctni|llbn|amazing\s*facts|kto|trwam|vera\s*24|vera24|tsargrad|vision\s*heaven|winners\s*chapel|loveworld|voix\s*de\s*la\s*croix|j[eé]sus\s*vous\s*aime|virgen\s*de|diocesis|di[oó]cesis|arquidioces|parroquia|padre\s*cicero|terceiro\s*anjo|voz\s*del\s*cielo|leon\s*de\s*juda|cristovision|teleradio\s*pace|tele\s*padre\s*pio|4e\.gr|voice\s*of\s*god|joshua\s*tv|isaac\s*tv|grace\s*network|watchmen\s*christian|superchannel|watc|wlmb|wtgl|wggn|wlla|wcod|wgod|aghapy|coptic|noursat|nour\s*al\s*koddass|nour\s*el\s*shabeb|nour\s*al\s*sharq|nour\s*mariam|nourtv\.net|nourtv\.ae|tele\s*lumiere|sat\s*7|sat7|koogi|me-?sat|metv\.org|al\s*karma|alkarma|elbeshara|alhorreya|al\s*horreya|malakoot|logos\s*tv|abnsat|abnturkey|ishtartv|mohabat|cycnow|charityradiotv|charitytv|voie-?tv|subhavaartha|rth-?tv2\s*gospel|telesandomenico|tv2000|tvca|tvgracia|uncion|vtv\s*canal\s*17|way\s*tv|wclo|welu|whole\s*word|sanjose\s*tv|san\s*jos[eé]|rcc\s*tv|real\s*life\s*network|rede\s*gospel|reforma\s*tv|rhema\s*tv|riddim|rit\s*tv|rlw\s*tv|rt\s*jva|rtn\s*chicago|rtv\s*pendimi|rtvc|sion\s*tv|spirit\s*tv|sumtv|tv\s*estrella|televida|urejesho|vida\s*nueva|vision\s*latina|gcn\s*america|gcn\.kr|good\s*tv|ibn\s*tv|iglesia\s*del\s*camino|rutc|aaseervatham|angel\s*tv|apostol|aradana|awakening\s*tv|cgntv|madha\s*tv|medjugorje|maria\s*plus|nijam\s*tv|nireekshana|4veh|shelanu|shubhsandesh|mercytv\.in)\b|(قبط|أغابي|اغابي|نورسات|كووجي|سات\s*7|الكرمة|الحرية|البشارة|الملكوت|نور القداس|نور مريم|نور الشباب|مسيح|كنيسة|كنائس|إنجيل|انجيل|يسوع|المسيح|أرثوذكس|كاثوليك|بروتستانت)/i;
+
+const ISLAMIC_RELIGIOUS_PATTERN =
+  /\b(quran|koran|qur.?an|islam|muslim|sunnah|sunna|sonnah|makkah|mecca|madinah|medina|iqraa|majd|resalah|azhar|azhari|imam|ahlulbayt|ahlou\s*sunnah|karbala|hussein|fatima|zahra|zaynab|mahdi|mahdawi|huda|peace\s*tv|da.?wah|ummah|shia|sunni|nabi|rasoul|rasul|muhammad|zitouna|wesal|safaa|khadijah|baqir|alkawthar|velayat|fajar|albahjah|rodja|yufid|insan|muhammadiyah|salam|rahma|alnas|annoor|tawaf|diyanet|nabawi|assirat|abbassia|aimma|istiqama|jawadain|maaref|rafidain|sahat|wilayah|amozhgary|ashiil|ethraa|lalegul|dost|madani|marjaeyat|naajiya|paigham|thaqalayn|fazal|ahsan|wafa\s*tarim|qurain|dmi|mgi|lingkar|zainabia|habib|sharjah|ch4teen|safeer|khalid|hikma|noor\s*dubai|irfan|eman|iman|tanzil|furqan|tarim|aswaja|masjid|haramain|mta\d*|ahmadiyya|deen|barakah|tawheed|tawhid|hadith|eslah|a2i\s*religion)\b|(قرآن|القرآن|السنة|إسلام|اسلام|مسلم|اقرأ|المجد|الرسالة|الرساله|الأزهر|الإمام|الحسين|كربلاء|مكة|المدينة|الرحمة|الناس|وصال|صفا|الهدى|الندى|الزيتونة|إيمان|الأئمة|الاستقامة|الساحات|مهدويون|التنبيه النبوي|الشارقة)/i;
+
+const NON_CHRISTIAN_OTHER_RELIGIOUS_PATTERN =
+  /\b(bhakti|sadhna|aastha|sanskar|vedic|veda|sankara|shri|sai|sairam|hari|sikh|gsabha|buddh|bbs\s*tv|bbsi|wbs\s*tv|dhamma|daai|tzuchi|jew|jewish|torah|hidabroot|kabbalah|tirth|paras|jin|darshan|sadvidya|valam|zillarbarta|wisehumantv|ando\s*tv|saang|ragni|village\s*tv|aadinath|adhyatm|amrit\s*gurbani|anand\s*tv|boonniyom|channel\s*divya|dharm|divya\s*bhajan|divyavani|fateh\s*tv|hare\s*krsna|hindu|mangalmay|namdhari|ptc\s*simran|padharo|peace\s*of\s*mind|jayatv|lakshya|cvrom|dheeran)\b/i;
+
+const CHRISTIAN_RELIGIOUS_COUNTRIES = new Set([
+  'US', 'CA', 'UK', 'AU', 'NZ', 'IE', 'FR', 'DE', 'IT', 'ES', 'PT', 'PL', 'RO', 'GR',
+  'RU', 'UA', 'NL', 'BE', 'CH', 'AT', 'NO', 'SE', 'DK', 'FI', 'MT', 'VA', 'HU', 'BA',
+  'CZ', 'SK', 'LT', 'LV', 'EE', 'SI', 'HR', 'RS', 'BG', 'GE', 'AM', 'MD', 'BY',
+  'BR', 'MX', 'AR', 'CO', 'PE', 'CL', 'VE', 'EC', 'BO', 'PY', 'UY', 'CR', 'PA', 'GT',
+  'HN', 'SV', 'NI', 'DO', 'PR', 'CU', 'JM', 'TT', 'SR', 'SX', 'BQ', 'VI', 'WS', 'HT',
+  'PH', 'NG', 'KE', 'TZ', 'GH', 'ZA', 'UG', 'ZW', 'ZM', 'MW', 'RW', 'CD', 'CI', 'CM',
+  'TG', 'BJ', 'AO', 'MZ', 'ET', 'CY', 'LB', 'EG',
+]);
+
+function isChristianReligiousChannel(
+  ch: {
+    id: string;
+    name: string;
+    country?: string | null;
+    website?: string | null;
+    network?: string | null;
+    alt_names?: string[];
+  },
+  cats: string[],
+): boolean {
+  const isReligiousCat = cats.includes('religious');
+  const isEntertainmentOnly = !isReligiousCat && (cats.includes('series') || cats.includes('movies'));
+  if (isEntertainmentOnly) return false;
+
+  const altText = Array.isArray(ch.alt_names) ? ch.alt_names.join(' ') : '';
+  const combined = `${ch.id} ${ch.name} ${ch.network || ''} ${ch.website || ''} ${altText}`;
+
+  if (CHRISTIAN_NETWORK_EXPLICIT_PATTERN.test(combined)) {
+    return true;
+  }
+
+  if (!isReligiousCat) {
+    return false;
+  }
+
+  if (ISLAMIC_RELIGIOUS_PATTERN.test(combined) || NON_CHRISTIAN_OTHER_RELIGIOUS_PATTERN.test(combined)) {
+    return false;
+  }
+
+  const country = (ch.country || '').toUpperCase();
+  if (country === 'IN' && /\bmercy\s*tv\b/i.test(combined)) {
+    return true;
+  }
+
+  return CHRISTIAN_RELIGIOUS_COUNTRIES.has(country);
 }
 
 function classifyChannelContent(name: string, categories: string[]): ContentRating {
@@ -457,9 +564,119 @@ async function verifyUrlsConcurrently(
   );
 }
 
+function buildContinentsMeta(countries: TvCountry[]): TvContinent[] {
+  const result: TvContinent[] = [];
+  for (const def of CONTINENT_DEFINITIONS) {
+    let channelCount = 0;
+    let countryCount = 0;
+    for (const country of countries) {
+      if (country.continent === def.code) {
+        channelCount += country.channelCount;
+        countryCount += 1;
+      }
+    }
+    if (channelCount > 0) {
+      result.push({
+        code: def.code,
+        nameAr: def.nameAr,
+        icon: def.icon,
+        channelCount,
+        countryCount,
+      });
+    }
+  }
+  return result;
+}
+
+function buildArabRegionsMeta(countries: TvCountry[]): TvArabRegion[] {
+  const result: TvArabRegion[] = [];
+  for (const def of ARAB_SUBREGIONS) {
+    let channelCount = 0;
+    let countryCount = 0;
+    for (const country of countries) {
+      if (def.countries.has(country.code)) {
+        channelCount += country.channelCount;
+        countryCount += 1;
+      }
+    }
+    if (channelCount > 0) {
+      result.push({
+        code: def.code,
+        nameAr: def.nameAr,
+        icon: def.icon,
+        channelCount,
+        countryCount,
+      });
+    }
+  }
+  return result;
+}
+
+function buildLanguagesMeta(channels: TvChannel[]): TvLanguageMeta[] {
+  const counts = new Map<string, number>();
+  for (const ch of channels) {
+    if (!ch.languages) continue;
+    for (const lang of ch.languages) {
+      counts.set(lang, (counts.get(lang) || 0) + 1);
+    }
+  }
+  const result: TvLanguageMeta[] = [];
+  for (const def of LANGUAGE_DEFINITIONS) {
+    const channelCount = counts.get(def.code) || 0;
+    if (channelCount > 0) {
+      result.push({
+        code: def.code,
+        nameAr: def.nameAr,
+        channelCount,
+      });
+    }
+  }
+  return result;
+}
+
+function buildPackageCategories(channels: TvChannel[]): TvCategory[] {
+  const categories: TvCategory[] = [];
+
+  // Preserve standalone live 'sport' channel category first if present
+  let sportCount = 0;
+  for (const ch of channels) {
+    if (ch.categories.includes('sport')) {
+      sportCount += 1;
+    }
+  }
+  if (sportCount > 0) {
+    categories.push({
+      id: 'sport',
+      nameEn: 'sport',
+      nameAr: 'sport',
+      channelCount: sportCount,
+    });
+  }
+
+  for (const pkg of CHANNEL_PACKAGES) {
+    const sourceSet = PACKAGE_SOURCE_MAP.get(pkg.id);
+    if (!sourceSet) continue;
+    let count = 0;
+    for (const ch of channels) {
+      if (ch.categories.some((c) => sourceSet.has(c.toLowerCase()))) {
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      categories.push({
+        id: pkg.id,
+        nameEn: pkg.nameEn,
+        nameAr: pkg.nameAr,
+        channelCount: count,
+      });
+    }
+  }
+
+  return categories;
+}
+
 function rebuildStoreMeta(store: CatalogStore): void {
   const countryCounts = new Map<string, number>();
-  const categoryCounts = new Map<string, number>();
   const channelById = new Map<string, TvChannel>();
   let totalStreams = 0;
   let arabChannelCount = 0;
@@ -471,9 +688,6 @@ function rebuildStoreMeta(store: CatalogStore): void {
     if (ARAB_COUNTRY_CODES.has(ch.country)) {
       arabChannelCount++;
     }
-    for (const cat of ch.categories) {
-      categoryCounts.set(cat, (categoryCounts.get(cat) || 0) + 1);
-    }
   }
 
   const countries: TvCountry[] = [];
@@ -484,27 +698,23 @@ function rebuildStoreMeta(store: CatalogStore): void {
       nameEn: rawC?.name || code,
       nameAr: getCountryNameAr(code, rawC?.name || code),
       flag: rawC?.flag || '🌐',
+      continent: getContinentForCountry(code),
       channelCount: count,
       isArab: ARAB_COUNTRY_CODES.has(code),
     });
   }
   countries.sort((a, b) => b.channelCount - a.channelCount);
 
-  const categories: TvCategory[] = [];
-  for (const [id, count] of categoryCounts.entries()) {
-    const rawCat = store.categoryMap.get(id);
-    const fallbackEn = getCategoryFallbackNameEn(id);
-    categories.push({
-      id,
-      nameEn: rawCat?.name || fallbackEn,
-      nameAr: getCategoryNameAr(id, rawCat?.name || fallbackEn),
-      channelCount: count,
-    });
-  }
-  categories.sort(compareCategoriesByPriority);
+  const continents = buildContinentsMeta(countries);
+  const arabRegions = buildArabRegionsMeta(countries);
+  const languages = buildLanguagesMeta(store.channels);
+  const categories = buildPackageCategories(store.channels);
 
   store.channelById = channelById;
   store.meta = {
+    continents,
+    arabRegions,
+    languages,
     countries,
     categories,
     totalChannels: store.channels.length,
@@ -537,14 +747,9 @@ function pruneDeadFromStore(store: CatalogStore): number {
 
     if (liveStreams.length !== ch.streams.length) {
       ch.streams = liveStreams;
-      const hasGeo = liveStreams.some((s) => isStreamGeoBlocked(s));
       const hasOpen = liveStreams.some((s) => !isStreamGeoBlocked(s));
-      ch.isGeoRestricted = hasGeo;
+      ch.isGeoRestricted = false;
       ch.hasOpenStream = hasOpen;
-      if (!hasGeo) {
-        ch.categories = ch.categories.filter((c) => c !== 'geo_restricted');
-        if (ch.categories.length === 0) ch.categories = ['general'];
-      }
     }
 
     surviving.push(ch);
@@ -942,19 +1147,7 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         c.toLowerCase(),
       );
       if (isAdultChannel(ch.name, cats, Boolean(ch.is_nsfw))) continue;
-
-      const isBeinChannel =
-        BEIN_CHANNEL_PATTERN.test(ch.name) ||
-        BEIN_CHANNEL_PATTERN.test(ch.id) ||
-        (ch.network ? BEIN_CHANNEL_PATTERN.test(ch.network) : false) ||
-        (Array.isArray(ch.alt_names) && ch.alt_names.some((a) => BEIN_CHANNEL_PATTERN.test(a)));
-
-      if (isBeinChannel && !cats.includes('bein_sports')) {
-        cats.push('bein_sports');
-      }
-      if (PREMIER_LEAGUE_FREE_CHANNEL_IDS.has(ch.id) && !cats.includes('premier_league_free')) {
-        cats.push('premier_league_free');
-      }
+      if (isChristianReligiousChannel(ch, cats)) continue;
 
       // Add extra verified open-source FAST mirror for beIN SPORTS XTRA
       if (ch.id === 'beINSPORTSXTRA.us') {
@@ -974,12 +1167,7 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         }
       }
 
-      const hasGeoBlockedStream = streams.some((s) => isStreamGeoBlocked(s));
       const hasOpenStream = streams.some((s) => !isStreamGeoBlocked(s));
-
-      if (hasGeoBlockedStream && !cats.includes('geo_restricted')) {
-        cats.push('geo_restricted');
-      }
 
       // Sort streams: open (non-geo-blocked) first, then HTTPS, then higher resolution
       streams.sort((a, b) => {
@@ -1005,10 +1193,11 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         arabChannelCount++;
       }
 
+      const altNames = Array.isArray(ch.alt_names) ? ch.alt_names : [];
       const item: TvChannel = {
         id: ch.id,
         name: ch.name,
-        altNames: Array.isArray(ch.alt_names) ? ch.alt_names : [],
+        altNames,
         country: countryCode,
         countryNameAr,
         countryFlag,
@@ -1017,8 +1206,9 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         website: ch.website && isSafeHttpUrl(ch.website) ? ch.website : null,
         streams,
         contentRating,
-        isGeoRestricted: hasGeoBlockedStream,
+        isGeoRestricted: false,
         hasOpenStream,
+        languages: detectChannelLanguages(ch.name, altNames, countryCode, rawCountry),
       };
 
       channels.push(item);
@@ -1204,17 +1394,18 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
       streamUrlById.set(streamId, embedUrl);
       totalStreams++;
       const rawC = countryMap.get(found.country);
-      const cats = ['bein_sports', 'sports'];
+      const cats = ['sports'];
       for (const cat of cats) {
         categoryCounts.set(cat, (categoryCounts.get(cat) || 0) + 1);
       }
       countryCounts.set(found.country, (countryCounts.get(found.country) || 0) + 1);
       if (ARAB_COUNTRY_CODES.has(found.country)) arabChannelCount++;
 
+      const ytAltNames = ['beIN Sports', 'YouTube Live'];
       const ytChannel: TvChannel = {
         id: found.id,
         name: found.name,
-        altNames: ['beIN Sports', 'YouTube Live'],
+        altNames: ytAltNames,
         country: found.country,
         countryNameAr: getCountryNameAr(found.country, rawC?.name || found.country),
         countryFlag: rawC?.flag || '🌐',
@@ -1234,6 +1425,7 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         contentRating: 'general',
         isGeoRestricted: false,
         hasOpenStream: true,
+        languages: detectChannelLanguages(found.name, ytAltNames, found.country, rawC),
       };
       channels.push(ytChannel);
       channelById.set(ytChannel.id, ytChannel);
@@ -1288,6 +1480,7 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         contentRating: 'general',
         isGeoRestricted: false,
         hasOpenStream: true,
+        languages: detectChannelLanguages(sc.name, sc.altNames, 'INT', undefined, true),
       };
       channels.push(sportChannel);
       channelById.set(sportChannel.id, sportChannel);
@@ -1312,24 +1505,17 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         nameEn: rawC?.name || code,
         nameAr: getCountryNameAr(code, rawC?.name || code),
         flag: rawC?.flag || '🌐',
+        continent: getContinentForCountry(code),
         channelCount: count,
         isArab: ARAB_COUNTRY_CODES.has(code),
       });
     }
     countries.sort((a, b) => b.channelCount - a.channelCount);
 
-    const categories: TvCategory[] = [];
-    for (const [id, count] of categoryCounts.entries()) {
-      const rawCat = categoryMap.get(id);
-      const fallbackEn = getCategoryFallbackNameEn(id);
-      categories.push({
-        id,
-        nameEn: rawCat?.name || fallbackEn,
-        nameAr: getCategoryNameAr(id, rawCat?.name || fallbackEn),
-        channelCount: count,
-      });
-    }
-    categories.sort(compareCategoriesByPriority);
+    const continents = buildContinentsMeta(countries);
+    const arabRegions = buildArabRegionsMeta(countries);
+    const languages = buildLanguagesMeta(channels);
+    const categories = buildPackageCategories(channels);
 
     const store: CatalogStore = {
       channels,
@@ -1339,6 +1525,9 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
       countryMap,
       categoryMap,
       meta: {
+        continents,
+        arabRegions,
+        languages,
         countries,
         categories,
         totalChannels: channels.length,
@@ -1582,10 +1771,12 @@ async function startServer() {
       const store = await loadCatalog();
       const countryParam = typeof req.query.country === 'string' ? req.query.country.trim().toUpperCase() : 'ALL';
       const categoryParam = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : 'all';
+      const langParam = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase() : 'all';
       const qParam = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100).toLowerCase() : '';
       const idsParam = typeof req.query.ids === 'string' ? req.query.ids.trim().slice(0, 4000) : '';
       const hdOnly = req.query.hdOnly === 'true';
       const httpsOnly = req.query.httpsOnly === 'true';
+      const stableOnly = req.query.stableOnly === 'true';
       const ratingParam = typeof req.query.contentRating === 'string' ? req.query.contentRating.trim() : 'all';
       const pageRaw = Number(req.query.page || 1);
       const limitRaw = Number(req.query.limit || 48);
@@ -1601,20 +1792,32 @@ async function startServer() {
 
         if (ratingParam === 'movies_clips') {
           list = list.filter((ch) => ch.contentRating === 'movies_clips');
-        } else if (ratingParam === 'geo_restricted') {
-          list = list.filter((ch) => Boolean(ch.isGeoRestricted));
         }
 
         if (countryParam && countryParam !== 'ALL') {
+          const arabRegionSet = getArabRegionCodes(countryParam);
           if (countryParam === 'ARAB') {
             list = list.filter((ch) => ARAB_COUNTRY_CODES.has(ch.country));
+          } else if (arabRegionSet) {
+            list = list.filter((ch) => arabRegionSet.has(ch.country));
+          } else if (countryParam.startsWith('CONT_')) {
+            list = list.filter((ch) => getContinentForCountry(ch.country) === countryParam);
           } else {
             list = list.filter((ch) => ch.country === countryParam);
           }
         }
 
         if (categoryParam && categoryParam !== 'all') {
-          list = list.filter((ch) => ch.categories.includes(categoryParam));
+          const pkgSources = PACKAGE_SOURCE_MAP.get(categoryParam);
+          if (pkgSources) {
+            list = list.filter((ch) => ch.categories.some((cat) => pkgSources.has(cat.toLowerCase())));
+          } else {
+            list = list.filter((ch) => ch.categories.includes(categoryParam));
+          }
+        }
+
+        if (langParam && langParam !== 'all') {
+          list = list.filter((ch) => ch.languages?.includes(langParam));
         }
 
         if (httpsOnly) {
@@ -1628,6 +1831,17 @@ async function startServer() {
               return score >= 720;
             }),
           );
+        }
+
+        if (stableOnly) {
+          const verifiedList = list.filter((ch) =>
+            ch.streams.some((s) => isHealthFresh(s.url, s.referer)?.ok && s.isHttps),
+          );
+          if (verifiedList.length > 0) {
+            list = verifiedList;
+          } else {
+            list = list.filter((ch) => ch.streams.some((s) => s.isHttps) && Boolean(ch.logo));
+          }
         }
 
         if (qParam) {
@@ -1693,22 +1907,34 @@ async function startServer() {
       const store = await loadCatalog();
       const countryParam = typeof req.query.country === 'string' ? req.query.country.trim().toUpperCase() : 'ALL';
       const categoryParam = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : 'all';
+      const langParam = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase() : 'all';
       const ratingParam = typeof req.query.contentRating === 'string' ? req.query.contentRating.trim() : 'all';
 
       const getPool = () => {
         let list = store.channels;
+        const arabRegionSet = getArabRegionCodes(countryParam);
         if (countryParam === 'ARAB') {
           list = list.filter((ch) => ARAB_COUNTRY_CODES.has(ch.country));
+        } else if (arabRegionSet) {
+          list = list.filter((ch) => arabRegionSet.has(ch.country));
+        } else if (countryParam.startsWith('CONT_')) {
+          list = list.filter((ch) => getContinentForCountry(ch.country) === countryParam);
         } else if (countryParam && countryParam !== 'ALL') {
           list = list.filter((ch) => ch.country === countryParam);
         }
         if (categoryParam && categoryParam !== 'all') {
-          list = list.filter((ch) => ch.categories.includes(categoryParam));
+          const pkgSources = PACKAGE_SOURCE_MAP.get(categoryParam);
+          if (pkgSources) {
+            list = list.filter((ch) => ch.categories.some((cat) => pkgSources.has(cat.toLowerCase())));
+          } else {
+            list = list.filter((ch) => ch.categories.includes(categoryParam));
+          }
+        }
+        if (langParam && langParam !== 'all') {
+          list = list.filter((ch) => ch.languages?.includes(langParam));
         }
         if (ratingParam === 'movies_clips') {
           list = list.filter((ch) => ch.contentRating === 'movies_clips');
-        } else if (ratingParam === 'geo_restricted') {
-          list = list.filter((ch) => Boolean(ch.isGeoRestricted));
         }
         return list.length > 0 ? list : store.channels;
       };
@@ -2943,10 +3169,9 @@ async function startServer() {
     store: CatalogStore | null,
   ): MatchedBroadcastChannel[] {
     if (!store || match.leagueId !== 'eng') return [];
-    const targetCategory = 'premier_league_free';
 
     const candidates = store.channels.filter(
-      (ch) => ch.categories.includes(targetCategory) && ch.id !== matchedChannelId,
+      (ch) => PREMIER_LEAGUE_FREE_CHANNEL_IDS.has(ch.id) && ch.id !== matchedChannelId,
     );
     if (candidates.length === 0) return [];
 

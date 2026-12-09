@@ -24,6 +24,7 @@ export interface TvChannel {
   contentRating?: ContentRating;
   isGeoRestricted?: boolean;
   hasOpenStream?: boolean;
+  languages?: string[];
 }
 
 export interface TvCountry {
@@ -33,6 +34,29 @@ export interface TvCountry {
   flag: string;
   channelCount: number;
   isArab: boolean;
+  continent: string;
+}
+
+export interface TvContinent {
+  code: string;
+  nameAr: string;
+  icon: string;
+  channelCount: number;
+  countryCount: number;
+}
+
+export interface TvArabRegion {
+  code: string;
+  nameAr: string;
+  icon: string;
+  channelCount: number;
+  countryCount: number;
+}
+
+export interface TvLanguageMeta {
+  code: string;
+  nameAr: string;
+  channelCount: number;
 }
 
 export interface TvCategory {
@@ -44,6 +68,9 @@ export interface TvCategory {
 
 export interface CatalogMeta {
   countries: TvCountry[];
+  continents: TvContinent[];
+  arabRegions: TvArabRegion[];
+  languages: TvLanguageMeta[];
   categories: TvCategory[];
   totalChannels: number;
   totalStreams: number;
@@ -145,6 +172,7 @@ export type IptvMediaType = 'live' | 'vod' | 'series';
 
 export interface IptvAccountStatus {
   connected: boolean;
+  saved: boolean;
   source: 'env' | 'session' | 'none';
   serverUrl: string | null;
   username: string | null;

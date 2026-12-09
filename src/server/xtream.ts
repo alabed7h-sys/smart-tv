@@ -151,15 +151,113 @@ const BROWSER_UA =
 const LIBRARY_TTL_MS = 15 * 60 * 1000;
 const HOST_MODE_TTL_MS = 60 * 60 * 1000;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SAVED_COOKIE_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 const XTREAM_ADULT_PATTERN =
   /\b(xxx|nsfw|porn|erotic|playboy|hustler|brazzers|dorcel|for\s+adults?|adult\s+only|adults?)\b|(\+18|18\+|للكبار|إباحي|اباحي)/i;
 
 const COOKIE_NAME = 'iptv_sid';
+const SAVED_COOKIE_NAME = 'iptv_saved';
 
 export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void {
   const hostTransportMode = new Map<string, { mode: 'direct' | 'xtremplay'; at: number }>();
-  const sessions = new Map<string, { creds: XtreamCredentials; createdAt: number }>();
+  const sessions = new Map<string, { creds: XtreamCredentials; createdAt: number; maxAgeMs: number }>();
   const accountCaches = new Map<string, AccountSessionCache>();
+
+  const encryptionKey = crypto
+    .createHash('sha256')
+    .update(process.env.SESSION_SECRET?.trim() || deps.hmacSecret)
+    .digest();
+
+  function setPartitionedCookie(res: Response, name: string, value: string, maxAgeSec?: number): void {
+    const parts = [
+      `${name}=${encodeURIComponent(value)}`,
+      'Path=/',
+      'HttpOnly',
+      'Secure',
+      'SameSite=None',
+      'Partitioned',
+    ];
+    if (typeof maxAgeSec === 'number') {
+      parts.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`);
+    }
+    res.append('Set-Cookie', parts.join('; '));
+  }
+
+  function clearPartitionedCookie(res: Response, name: string): void {
+    const parts = [
+      `${name}=`,
+      'Path=/',
+      'Max-Age=0',
+      'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+      'HttpOnly',
+      'Secure',
+      'SameSite=None',
+      'Partitioned',
+    ];
+    res.append('Set-Cookie', parts.join('; '));
+  }
+
+  function isValidMutationRequest(req: Request): boolean {
+    const customHdr = req.headers['x-requested-with'];
+    if (typeof customHdr === 'string' && customHdr.trim().length > 0) {
+      return true;
+    }
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const forwardedHost =
+      typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0].trim() : '';
+    const hostHeader = forwardedHost || (typeof req.headers.host === 'string' ? req.headers.host.trim() : '');
+    if (originHeader && hostHeader) {
+      try {
+        return new URL(originHeader).host.toLowerCase() === hostHeader.toLowerCase();
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function encryptSavedCredentials(creds: XtreamCredentials): string {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey, iv);
+    const payload = JSON.stringify({
+      s: creds.serverUrl,
+      u: creds.username,
+      p: creds.password,
+    });
+    const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+  }
+
+  function decryptSavedCredentials(rawToken: string): XtreamCredentials | null {
+    try {
+      const parts = rawToken.split('.');
+      if (parts.length !== 3) return null;
+      const iv = Buffer.from(parts[0], 'base64url');
+      const tag = Buffer.from(parts[1], 'base64url');
+      const data = Buffer.from(parts[2], 'base64url');
+      if (iv.length !== 12 || tag.length !== 16 || data.length === 0) return null;
+
+      const decipher = crypto.createDecipheriv('aes-256-gcm', encryptionKey, iv);
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+      const parsed = JSON.parse(decrypted) as { s?: unknown; u?: unknown; p?: unknown };
+      if (typeof parsed.s !== 'string' || typeof parsed.u !== 'string' || typeof parsed.p !== 'string') {
+        return null;
+      }
+      if (!deps.isSafeHttpUrl(parsed.s) || !parsed.u || !parsed.p) {
+        return null;
+      }
+      return {
+        serverUrl: normalizeXtreamServerUrl(parsed.s),
+        username: parsed.u,
+        password: parsed.p,
+        source: 'session',
+      };
+    } catch {
+      return null;
+    }
+  }
 
   function getAccountKey(creds: XtreamCredentials): string {
     return crypto
@@ -244,7 +342,7 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
   function resolveSessionIdFromRequest(req: Request): string | null {
     const now = Date.now();
     for (const [k, entry] of sessions.entries()) {
-      if (now - entry.createdAt > SESSION_TTL_MS) {
+      if (now - entry.createdAt > entry.maxAgeMs) {
         sessions.delete(k);
       }
     }
@@ -252,6 +350,13 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
     const fromCookie = parseCookie(req, COOKIE_NAME);
     if (fromCookie) {
       const verified = verifySessionToken(fromCookie);
+      if (verified && sessions.has(verified)) return verified;
+    }
+
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      const bearerToken = authHeader.slice(7).trim();
+      const verified = verifySessionToken(bearerToken);
       if (verified && sessions.has(verified)) return verified;
     }
 
@@ -270,19 +375,52 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
     return null;
   }
 
-  function getActiveCredentials(req: Request): { creds: XtreamCredentials | null; sessionToken: string | null } {
+  function hasValidSavedCookie(req: Request): XtreamCredentials | null {
+    const raw = parseCookie(req, SAVED_COOKIE_NAME);
+    if (!raw) return null;
+    return decryptSavedCredentials(raw);
+  }
+
+  function getActiveCredentials(
+    req: Request,
+    res?: Response,
+  ): { creds: XtreamCredentials | null; sessionToken: string | null; saved: boolean } {
+    const savedCredsFromCookie = hasValidSavedCookie(req);
     const sid = resolveSessionIdFromRequest(req);
     if (sid) {
       const entry = sessions.get(sid);
       if (entry) {
-        return { creds: entry.creds, sessionToken: signSessionToken(sid) };
+        return {
+          creds: entry.creds,
+          sessionToken: signSessionToken(sid),
+          saved: Boolean(savedCredsFromCookie),
+        };
       }
     }
+
+    if (savedCredsFromCookie) {
+      const newSid = crypto.randomBytes(24).toString('base64url');
+      sessions.set(newSid, {
+        creds: savedCredsFromCookie,
+        createdAt: Date.now(),
+        maxAgeMs: SAVED_COOKIE_MAX_AGE_SEC * 1000,
+      });
+      const signedToken = signSessionToken(newSid);
+      if (res) {
+        setPartitionedCookie(res, COOKIE_NAME, signedToken, SAVED_COOKIE_MAX_AGE_SEC);
+      }
+      return {
+        creds: savedCredsFromCookie,
+        sessionToken: signedToken,
+        saved: true,
+      };
+    }
+
     const envCreds = getEnvCredentials();
     if (envCreds) {
-      return { creds: envCreds, sessionToken: null };
+      return { creds: envCreds, sessionToken: null, saved: Boolean(savedCredsFromCookie) };
     }
-    return { creds: null, sessionToken: null };
+    return { creds: null, sessionToken: null, saved: false };
   }
 
   function buildSessionQuerySuffix(sessionToken: string | null): string {
@@ -637,10 +775,12 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
     creds: XtreamCredentials | null,
     auth: XtreamAuthResponse | null,
     cache: AccountSessionCache | null,
+    saved = false,
   ): IptvAccountStatus {
     if (!creds || !auth?.user_info) {
       return {
         connected: false,
+        saved: false,
         source: 'none',
         serverUrl: null,
         username: null,
@@ -659,6 +799,7 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
     const { expiresAtIso, expiresLabel } = formatExpiry(ui.exp_date);
     return {
       connected: true,
+      saved,
       source: creds.source,
       serverUrl: creds.serverUrl,
       username: ui.username || creds.username,
@@ -677,9 +818,9 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
 
   app.get('/api/iptv/status', async (req: Request, res: Response) => {
     try {
-      const { creds } = getActiveCredentials(req);
+      const { creds, sessionToken, saved } = getActiveCredentials(req, res);
       if (!creds) {
-        res.json(buildStatusResponse(null, null, null));
+        res.json(buildStatusResponse(null, null, null, false));
         return;
       }
       const cache = getOrCreateAccountCache(creds);
@@ -689,25 +830,33 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
           if (auth?.user_info && Number(auth.user_info.auth) === 1) {
             cache.auth = auth;
           } else {
-            res.json(buildStatusResponse(null, null, null));
+            res.json(buildStatusResponse(null, null, null, false));
             return;
           }
         } catch {
-          res.json(buildStatusResponse(null, null, null));
+          res.json(buildStatusResponse(null, null, null, false));
           return;
         }
       }
-      res.json(buildStatusResponse(creds, cache.auth, cache));
+      res.json({
+        ...buildStatusResponse(creds, cache.auth, cache, saved),
+        ...(sessionToken ? { sessionToken } : {}),
+      });
     } catch {
       res.status(500).json({ error: 'تعذر التحقق من حالة اشتراك IPTV.' });
     }
   });
 
   app.post('/api/iptv/connect', async (req: Request, res: Response) => {
+    if (!isValidMutationRequest(req)) {
+      res.status(403).json({ error: 'طلب غير مصرح به.' });
+      return;
+    }
     try {
       const rawServer = typeof req.body?.serverUrl === 'string' ? req.body.serverUrl.trim() : '';
       const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
       const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+      const remember = Boolean(req.body?.remember);
 
       if (!rawServer || !username || !password) {
         res.status(400).json({ error: 'يرجى إدخال رابط الخادم واسم المستخدم وكلمة المرور.' });
@@ -745,23 +894,33 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
       cache.auth = auth;
 
       const sid = crypto.randomBytes(24).toString('base64url');
-      sessions.set(sid, { creds, createdAt: Date.now() });
+      const maxAgeMs = remember ? SAVED_COOKIE_MAX_AGE_SEC * 1000 : SESSION_TTL_MS;
+      sessions.set(sid, { creds, createdAt: Date.now(), maxAgeMs });
       const signedToken = signSessionToken(sid);
 
-      const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-      res.cookie(COOKIE_NAME, signedToken, {
-        httpOnly: true,
-        sameSite: isHttps ? 'none' : 'lax',
-        secure: isHttps,
-        maxAge: SESSION_TTL_MS,
-        path: '/',
-      });
+      setPartitionedCookie(
+        res,
+        COOKIE_NAME,
+        signedToken,
+        remember ? SAVED_COOKIE_MAX_AGE_SEC : Math.floor(SESSION_TTL_MS / 1000),
+      );
+
+      if (remember) {
+        setPartitionedCookie(
+          res,
+          SAVED_COOKIE_NAME,
+          encryptSavedCredentials(creds),
+          SAVED_COOKIE_MAX_AGE_SEC,
+        );
+      } else {
+        clearPartitionedCookie(res, SAVED_COOKIE_NAME);
+      }
 
       // Pre-warm live categories quietly
       loadBucket(creds, 'live', signedToken).catch(() => {});
 
       res.json({
-        status: buildStatusResponse(creds, auth, cache),
+        status: buildStatusResponse(creds, auth, cache, remember),
         sessionToken: signedToken,
       });
     } catch (err) {
@@ -771,24 +930,73 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
     }
   });
 
+  app.post('/api/iptv/save', (req: Request, res: Response) => {
+    if (!isValidMutationRequest(req)) {
+      res.status(403).json({ error: 'طلب غير مصرح به.' });
+      return;
+    }
+    const { creds, sessionToken } = getActiveCredentials(req, res);
+    if (!creds) {
+      res.status(401).json({ error: 'لا يوجد حساب IPTV متصل لحفظه.' });
+      return;
+    }
+
+    const sid = resolveSessionIdFromRequest(req);
+    if (sid) {
+      const entry = sessions.get(sid);
+      if (entry) {
+        entry.maxAgeMs = SAVED_COOKIE_MAX_AGE_SEC * 1000;
+        entry.createdAt = Date.now();
+      }
+    }
+    if (sessionToken) {
+      setPartitionedCookie(res, COOKIE_NAME, sessionToken, SAVED_COOKIE_MAX_AGE_SEC);
+    }
+    setPartitionedCookie(
+      res,
+      SAVED_COOKIE_NAME,
+      encryptSavedCredentials(creds),
+      SAVED_COOKIE_MAX_AGE_SEC,
+    );
+
+    const cache = getOrCreateAccountCache(creds);
+    res.json({
+      saved: true,
+      status: buildStatusResponse(creds, cache.auth, cache, true),
+    });
+  });
+
+  app.post('/api/iptv/forget', (req: Request, res: Response) => {
+    if (!isValidMutationRequest(req)) {
+      res.status(403).json({ error: 'طلب غير مصرح به.' });
+      return;
+    }
+    clearPartitionedCookie(res, SAVED_COOKIE_NAME);
+    const { creds } = getActiveCredentials(req);
+    const cache = creds ? getOrCreateAccountCache(creds) : null;
+    res.json({
+      saved: false,
+      status: buildStatusResponse(creds, cache?.auth || null, cache, false),
+    });
+  });
+
   app.post('/api/iptv/disconnect', (req: Request, res: Response) => {
+    if (!isValidMutationRequest(req)) {
+      res.status(403).json({ error: 'طلب غير مصرح به.' });
+      return;
+    }
     const sid = resolveSessionIdFromRequest(req);
     if (sid) {
       sessions.delete(sid);
     }
-    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-    res.clearCookie(COOKIE_NAME, {
-      httpOnly: true,
-      sameSite: isHttps ? 'none' : 'lax',
-      secure: isHttps,
-      path: '/',
-    });
-    res.json({ disconnected: true, status: buildStatusResponse(null, null, null) });
+    clearPartitionedCookie(res, COOKIE_NAME);
+    clearPartitionedCookie(res, SAVED_COOKIE_NAME);
+    res.json({ disconnected: true, status: buildStatusResponse(null, null, null, false) });
   });
 
   app.get('/api/iptv/categories', async (req: Request, res: Response) => {
     try {
-      const { creds, sessionToken } = getActiveCredentials(req);
+      const { creds, sessionToken } = getActiveCredentials(req, res);
       if (!creds) {
         res.status(401).json({ error: 'لا يوجد حساب IPTV متصل حالياً.' });
         return;
@@ -814,7 +1022,7 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
 
   app.get('/api/iptv/items', async (req: Request, res: Response) => {
     try {
-      const { creds, sessionToken } = getActiveCredentials(req);
+      const { creds, sessionToken } = getActiveCredentials(req, res);
       if (!creds) {
         res.status(401).json({ error: 'لا يوجد حساب IPTV متصل حالياً.' });
         return;
@@ -877,7 +1085,7 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
 
   app.get('/api/iptv/series/:id', async (req: Request, res: Response) => {
     try {
-      const { creds, sessionToken } = getActiveCredentials(req);
+      const { creds, sessionToken } = getActiveCredentials(req, res);
       if (!creds) {
         res.status(401).json({ error: 'لا يوجد حساب IPTV متصل حالياً.' });
         return;
@@ -966,7 +1174,7 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
 
   app.get('/api/iptv/play/:mediaType/:streamSpec', async (req: Request, res: Response) => {
     try {
-      const { creds } = getActiveCredentials(req);
+      const { creds } = getActiveCredentials(req, res);
       if (!creds) {
         res.status(401).json({ error: 'انتهت جلسة IPTV.' });
         return;
@@ -1013,7 +1221,6 @@ export function registerXtreamRoutes(app: Express, deps: XtreamRouteDeps): void 
         ext === 'm3u8' || ct.includes('mpegurl') || ct.includes('text/plain');
 
       res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Access-Control-Allow-Origin', '*');
 
       if (isPlaylist) {
         const text = await upstream.text();

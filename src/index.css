@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Readex Pro", "IBM Plex Sans Arabic", system-ui, sans-serif;
@@ -7,8 +8,14 @@
 }
 
 @layer base {
-  html {
+  :root {
     font-family: var(--font-sans);
+    background-color: #f4f6fa;
+    color: #0f172a;
+    color-scheme: light;
+  }
+
+  html.dark {
     background-color: #07090d;
     color: #f1f5f9;
     color-scheme: dark;

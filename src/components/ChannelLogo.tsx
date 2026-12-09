@@ -28,13 +28,13 @@ export function ChannelLogo({ src, name, size = 'md' }: ChannelLogoProps) {
   if (!src || failed) {
     return (
       <div
-        className={`${sizeClasses} shrink-0 flex flex-col items-center justify-center bg-[#181D27] border border-white/[0.07] text-slate-400 font-display font-semibold select-none`}
+        className={`${sizeClasses} shrink-0 flex flex-col items-center justify-center bg-slate-100 dark:bg-[#181D27] border border-slate-200 dark:border-white/[0.07] text-slate-600 dark:text-slate-400 font-display font-semibold select-none`}
         aria-hidden="true"
       >
         {initials ? (
-          <span className="tracking-tight text-slate-300">{initials}</span>
+          <span className="tracking-tight text-slate-700 dark:text-slate-300">{initials}</span>
         ) : (
-          <Tv className="w-4 h-4 text-slate-500" />
+          <Tv className="w-4 h-4 text-slate-400 dark:text-slate-500" />
         )}
       </div>
     );
@@ -42,7 +42,7 @@ export function ChannelLogo({ src, name, size = 'md' }: ChannelLogoProps) {
 
   return (
     <div
-      className={`${sizeClasses} shrink-0 flex items-center justify-center bg-[#0F131A] border border-white/[0.08] p-1.5 overflow-hidden`}
+      className={`${sizeClasses} shrink-0 flex items-center justify-center bg-slate-800 dark:bg-[#0F131A] border border-slate-300 dark:border-white/[0.08] p-1.5 overflow-hidden`}
     >
       <img
         src={src}

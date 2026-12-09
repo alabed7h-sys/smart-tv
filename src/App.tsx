@@ -9,11 +9,13 @@ import {
   LayoutGrid,
   List,
   MonitorPlay,
+  Moon,
   RefreshCw,
   RotateCcw,
   Search,
   Settings2,
   Shuffle,
+  Sun,
   Trophy,
   Tv,
 } from 'lucide-react';
@@ -27,6 +29,7 @@ import { MovieCard } from './components/MovieCard';
 import { MOVIE_GENRES, MovieGenreSidebar } from './components/MovieGenreSidebar';
 import { TvPlayerStage } from './components/TvPlayerStage';
 import type { ActiveMoviePlayback } from './components/TvPlayerStage';
+import { getArabRegionCodes, getArabRegionNameAr, getContinentNameAr } from './data/translations';
 import type {
   ActiveIptvPlayback,
   CatalogMeta,
@@ -47,18 +50,21 @@ import type {
 } from './types/tv';
 
 type NavTab = 'all' | 'iptv' | 'movies' | 'matches' | 'favorites';
-type RatingFilter = 'all' | 'movies_clips' | 'geo_restricted';
+type RatingFilter = 'all' | 'movies_clips';
 type MatchDatePreset = 'yesterday' | 'today' | 'tomorrow' | 'after_tomorrow' | 'week';
 type MatchStatusFilter = 'all' | 'live' | 'upcoming' | 'finished';
+type ThemeMode = 'dark' | 'light';
 
 const FAVORITES_KEY = 'worldtv_favorites_v1';
 const RECENT_KEY = 'worldtv_recent_v1';
-const IPTV_TOKEN_KEY = 'worldtv_iptv_st_v1';
+const IPTV_HINT_KEY = 'worldtv_iptv_hint_v1';
+const THEME_KEY = 'worldtv_theme_v1';
 const PAGE_SIZE = 48;
 const MOVIES_PAGE_SIZE = 60;
 
 const INITIAL_IPTV_STATUS: IptvAccountStatus = {
   connected: false,
+  saved: false,
   source: 'none',
   serverUrl: null,
   username: null,
@@ -108,11 +114,42 @@ function readStoredIds(key: string): string[] {
   }
 }
 
-function readSessionToken(): string | null {
+interface IptvSavedHint {
+  serverUrl: string;
+  username: string;
+}
+
+function readSavedIptvHint(): IptvSavedHint | null {
   try {
-    return sessionStorage.getItem(IPTV_TOKEN_KEY);
+    const raw = localStorage.getItem(IPTV_HINT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<IptvSavedHint>;
+    if (
+      typeof parsed?.serverUrl === 'string' &&
+      parsed.serverUrl.trim() &&
+      typeof parsed?.username === 'string' &&
+      parsed.username.trim()
+    ) {
+      return { serverUrl: parsed.serverUrl.trim(), username: parsed.username.trim() };
+    }
+    return null;
   } catch {
     return null;
+  }
+}
+
+function writeSavedIptvHint(hint: IptvSavedHint | null): void {
+  try {
+    if (!hint) {
+      localStorage.removeItem(IPTV_HINT_KEY);
+    } else {
+      localStorage.setItem(
+        IPTV_HINT_KEY,
+        JSON.stringify({ serverUrl: hint.serverUrl, username: hint.username }),
+      );
+    }
+  } catch {
+    // Ignore storage quota errors
   }
 }
 
@@ -121,15 +158,24 @@ export default function App() {
   const [metaLoading, setMetaLoading] = useState(true);
   const [metaError, setMetaError] = useState<string | null>(null);
 
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      return localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
   const [activeTab, setActiveTab] = useState<NavTab>('all');
   const [showRecentOnly, setShowRecentOnly] = useState(false);
   const [selectedCountry, setSelectedCountry] = useState<string>('ALL');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [selectedLanguage, setSelectedLanguage] = useState<string>('all');
   const [contentRatingFilter, setContentRatingFilter] = useState<RatingFilter>('all');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [hdOnly, setHdOnly] = useState(false);
   const [httpsOnly, setHttpsOnly] = useState(false);
+  const [stableOnly, setStableOnly] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [page, setPage] = useState(1);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
@@ -166,8 +212,12 @@ export default function App() {
   const [meccaClock, setMeccaClock] = useState<string>(() => getMeccaClockTime());
   const [loadingChannelId, setLoadingChannelId] = useState<string | null>(null);
 
-  // Xtream IPTV State
-  const [iptvSessionToken, setIptvSessionToken] = useState<string | null>(() => readSessionToken());
+  // Xtream IPTV State (session token stays in React memory only + HttpOnly Partitioned cookie)
+  const [iptvSessionToken, setIptvSessionToken] = useState<string | null>(null);
+  const iptvTokenRef = useRef<string | null>(null);
+  iptvTokenRef.current = iptvSessionToken;
+
+  const [savedIptvHint, setSavedIptvHint] = useState<IptvSavedHint | null>(() => readSavedIptvHint());
   const [iptvStatus, setIptvStatus] = useState<IptvAccountStatus>(INITIAL_IPTV_STATUS);
   const [iptvStatusLoading, setIptvStatusLoading] = useState(true);
   const [iptvMediaType, setIptvMediaType] = useState<IptvMediaType>('live');
@@ -204,8 +254,21 @@ export default function App() {
   const playerTopRef = useRef<HTMLDivElement | null>(null);
 
   const iptvHeaders = useMemo((): Record<string, string> => {
-    return iptvSessionToken ? { 'x-iptv-session': iptvSessionToken } : {};
+    return {
+      'X-Requested-With': 'WorldTVStudio',
+      ...(iptvSessionToken ? { Authorization: `Bearer ${iptvSessionToken}` } : {}),
+    };
   }, [iptvSessionToken]);
+
+  // Sync Day/Night theme class and persist preference
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [theme]);
 
   // Debounce search query
   useEffect(() => {
@@ -258,21 +321,52 @@ export default function App() {
     fetchMeta();
   }, [fetchMeta]);
 
-  // Check IPTV connection status on boot
+  // Check IPTV connection status on boot (auto-restores from encrypted HttpOnly cookie if saved)
   const fetchIptvStatus = useCallback(async () => {
     setIptvStatusLoading(true);
     try {
-      const res = await fetch('/api/iptv/status', { headers: iptvHeaders });
+      const headers: Record<string, string> = { 'X-Requested-With': 'WorldTVStudio' };
+      if (iptvTokenRef.current) {
+        headers.Authorization = `Bearer ${iptvTokenRef.current}`;
+      }
+      const res = await fetch('/api/iptv/status', {
+        credentials: 'same-origin',
+        headers,
+      });
       if (res.ok) {
-        const data = (await res.json()) as IptvAccountStatus;
-        setIptvStatus(data);
+        const data = (await res.json()) as IptvAccountStatus & { sessionToken?: string };
+        if (data.sessionToken) {
+          iptvTokenRef.current = data.sessionToken;
+          setIptvSessionToken(data.sessionToken);
+        }
+        const cleanStatus: IptvAccountStatus = {
+          connected: Boolean(data.connected),
+          saved: Boolean(data.saved),
+          source: data.source || 'none',
+          serverUrl: data.serverUrl ?? null,
+          username: data.username ?? null,
+          status: data.status ?? null,
+          expiresAtIso: data.expiresAtIso ?? null,
+          expiresLabel: data.expiresLabel ?? null,
+          maxConnections: data.maxConnections ?? null,
+          activeConnections: data.activeConnections ?? null,
+          liveCount: data.liveCount ?? 0,
+          vodCount: data.vodCount ?? 0,
+          seriesCount: data.seriesCount ?? 0,
+        };
+        setIptvStatus(cleanStatus);
+        if (cleanStatus.connected && cleanStatus.saved && cleanStatus.serverUrl && cleanStatus.username) {
+          const hint = { serverUrl: cleanStatus.serverUrl, username: cleanStatus.username };
+          writeSavedIptvHint(hint);
+          setSavedIptvHint(hint);
+        }
       }
     } catch {
       // Keep default disconnected status
     } finally {
       setIptvStatusLoading(false);
     }
-  }, [iptvHeaders]);
+  }, []);
 
   useEffect(() => {
     fetchIptvStatus();
@@ -291,6 +385,7 @@ export default function App() {
         const params = new URLSearchParams({ type: iptvMediaType });
         if (force) params.set('force', 'true');
         const res = await fetch(`/api/iptv/categories?${params.toString()}`, {
+          credentials: 'same-origin',
           headers: iptvHeaders,
         });
         if (!res.ok) {
@@ -329,6 +424,7 @@ export default function App() {
       });
       if (debouncedQuery) params.set('q', debouncedQuery);
       const res = await fetch(`/api/iptv/items?${params.toString()}`, {
+        credentials: 'same-origin',
         headers: iptvHeaders,
       });
       const data = (await res.json()) as IptvItemsResponse & { error?: string };
@@ -349,12 +445,21 @@ export default function App() {
   }, [fetchIptvItems]);
 
   const handleConnectIptv = useCallback(
-    async (serverUrl: string, username: string, password: string): Promise<string | null> => {
+    async (
+      serverUrl: string,
+      username: string,
+      password: string,
+      remember: boolean,
+    ): Promise<string | null> => {
       try {
         const res = await fetch('/api/iptv/connect', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ serverUrl, username, password }),
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'WorldTVStudio',
+          },
+          body: JSON.stringify({ serverUrl, username, password, remember }),
         });
         const data = (await res.json()) as {
           status?: IptvAccountStatus;
@@ -365,18 +470,26 @@ export default function App() {
           return data.error || 'تعذر الاتصال بحساب IPTV.';
         }
         if (data.sessionToken) {
+          iptvTokenRef.current = data.sessionToken;
           setIptvSessionToken(data.sessionToken);
-          try {
-            sessionStorage.setItem(IPTV_TOKEN_KEY, data.sessionToken);
-          } catch {
-            // Ignore
-          }
+        }
+        if (remember && data.status.serverUrl && data.status.username) {
+          const hint = { serverUrl: data.status.serverUrl, username: data.status.username };
+          writeSavedIptvHint(hint);
+          setSavedIptvHint(hint);
+        } else if (!remember) {
+          writeSavedIptvHint(null);
+          setSavedIptvHint(null);
         }
         setIptvStatus(data.status);
         setIptvSelectedCategory('all');
         setIptvSelectedSeries(null);
         setPage(1);
-        setNoticeMessage('تم الاتصال بحساب IPTV وتحميل تصنيفات المصدر بنجاح.');
+        setNoticeMessage(
+          remember
+            ? 'تم حفظ بيانات حساب IPTV والاتصال بالمصدر بنجاح.'
+            : 'تم الاتصال بحساب IPTV وتحميل تصنيفات المصدر بنجاح.',
+        );
         return null;
       } catch {
         return 'تعذر الاتصال بالخادم أثناء التحقق من الحساب.';
@@ -385,21 +498,69 @@ export default function App() {
     [],
   );
 
+  const handleSaveIptvData = useCallback(async (): Promise<string | null> => {
+    try {
+      const res = await fetch('/api/iptv/save', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: iptvHeaders,
+      });
+      const data = (await res.json()) as {
+        saved?: boolean;
+        status?: IptvAccountStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.status) {
+        return data.error || 'تعذر حفظ بيانات IPTV حالياً.';
+      }
+      setIptvStatus(data.status);
+      if (data.status.serverUrl && data.status.username) {
+        const hint = { serverUrl: data.status.serverUrl, username: data.status.username };
+        writeSavedIptvHint(hint);
+        setSavedIptvHint(hint);
+      }
+      setNoticeMessage('تم حفظ بيانات حساب IPTV بأمان للدخول التلقائي.');
+      return null;
+    } catch {
+      return 'تعذر حفظ بيانات IPTV بسبب خطأ في الشبكة.';
+    }
+  }, [iptvHeaders]);
+
+  const handleForgetIptvData = useCallback(async () => {
+    try {
+      const res = await fetch('/api/iptv/forget', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: iptvHeaders,
+      });
+      const data = (await res.json()) as { status?: IptvAccountStatus };
+      if (res.ok && data.status) {
+        setIptvStatus(data.status);
+      } else {
+        setIptvStatus((prev) => ({ ...prev, saved: false }));
+      }
+      writeSavedIptvHint(null);
+      setSavedIptvHint(null);
+      setNoticeMessage('تم مسح البيانات المحفوظة لحساب IPTV.');
+    } catch {
+      // Ignore transient error
+    }
+  }, [iptvHeaders]);
+
   const handleDisconnectIptv = useCallback(async () => {
     try {
       await fetch('/api/iptv/disconnect', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: iptvHeaders,
       });
     } catch {
       // Ignore
     }
+    iptvTokenRef.current = null;
     setIptvSessionToken(null);
-    try {
-      sessionStorage.removeItem(IPTV_TOKEN_KEY);
-    } catch {
-      // Ignore
-    }
+    writeSavedIptvHint(null);
+    setSavedIptvHint(null);
     setIptvStatus(INITIAL_IPTV_STATUS);
     setIptvCategories([]);
     setIptvItemsData({ mediaType: 'live', items: [], total: 0, page: 1, totalPages: 1 });
@@ -542,9 +703,11 @@ export default function App() {
       params.set('contentRating', contentRatingFilter);
       params.set('page', String(page));
       params.set('limit', String(PAGE_SIZE));
+      if (selectedLanguage !== 'all') params.set('lang', selectedLanguage);
       if (debouncedQuery) params.set('q', debouncedQuery);
       if (hdOnly) params.set('hdOnly', 'true');
       if (httpsOnly) params.set('httpsOnly', 'true');
+      if (stableOnly) params.set('stableOnly', 'true');
       if (activeIdsList) params.set('ids', activeIdsList.slice(0, 150).join(','));
 
       const res = await fetch(`/api/channels?${params.toString()}`);
@@ -567,10 +730,12 @@ export default function App() {
     showRecentOnly,
     selectedCountry,
     selectedCategory,
+    selectedLanguage,
     contentRatingFilter,
     debouncedQuery,
     hdOnly,
     httpsOnly,
+    stableOnly,
     page,
     favoriteIds,
     recentIds,
@@ -618,6 +783,7 @@ export default function App() {
         setIptvLoadingSeries(true);
         try {
           const res = await fetch(`/api/iptv/series/${encodeURIComponent(item.id)}`, {
+            credentials: 'same-origin',
             headers: iptvHeaders,
           });
           const data = (await res.json()) as IptvSeriesDetails & { error?: string };
@@ -766,6 +932,7 @@ export default function App() {
       params.set('country', selectedCountry);
       params.set('category', selectedCategory);
       params.set('contentRating', contentRatingFilter);
+      if (selectedLanguage !== 'all') params.set('lang', selectedLanguage);
       const res = await fetch(`/api/channels/random?${params.toString()}`);
       if (!res.ok) return;
       const channel = (await res.json()) as TvChannel;
@@ -782,6 +949,7 @@ export default function App() {
     handleSelectMovie,
     selectedCountry,
     selectedCategory,
+    selectedLanguage,
     contentRatingFilter,
     handleSelectChannel,
   ]);
@@ -844,12 +1012,14 @@ export default function App() {
     setShowRecentOnly(false);
     setSelectedCountry('ALL');
     setSelectedCategory('all');
+    setSelectedLanguage('all');
     setSelectedMovieGenre('all');
     setContentRatingFilter('all');
     setSearchInput('');
     setDebouncedQuery('');
     setHdOnly(false);
     setHttpsOnly(false);
+    setStableOnly(false);
     setPage(1);
     setNoticeMessage(null);
   };
@@ -881,7 +1051,14 @@ export default function App() {
     if (showRecentOnly) return 'المشاهدة مؤخراً';
     if (activeTab === 'favorites') return 'القنوات المفضلة';
     if (selectedCountry === 'ALL') return 'جميع دول العالم';
-    if (selectedCountry === 'ARAB') return 'الدول العربية';
+    if (selectedCountry === 'ARAB') return 'القنوات العربية';
+    if (getArabRegionCodes(selectedCountry)) {
+      return getArabRegionNameAr(selectedCountry);
+    }
+    if (selectedCountry.startsWith('CONT_')) {
+      const foundCont = meta?.continents?.find((ct) => ct.code === selectedCountry);
+      return foundCont ? `${foundCont.icon} ${foundCont.nameAr}` : getContinentNameAr(selectedCountry);
+    }
     const found = meta?.countries.find((c) => c.code === selectedCountry);
     return found ? `${found.flag} ${found.nameAr}` : selectedCountry;
   }, [
@@ -895,6 +1072,7 @@ export default function App() {
     selectedMovieGenre,
     showRecentOnly,
     selectedCountry,
+    meta?.continents,
     meta?.countries,
   ]);
 
@@ -904,16 +1082,16 @@ export default function App() {
   }, [matchesData?.leagues]);
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#07090D] text-slate-100">
+    <div className="min-h-screen flex flex-col bg-[#F4F6FA] dark:bg-[#07090D] text-slate-900 dark:text-slate-100 transition-colors">
       {/* Top Bar: Strict 3-Zone Contract (64px) */}
-      <header className="sticky top-0 z-40 h-[64px] bg-[#07090D]/95 backdrop-blur-md border-b border-white/[0.07] px-4 sm:px-6 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-40 h-[64px] bg-white/95 dark:bg-[#07090D]/95 backdrop-blur-md border-b border-slate-200 dark:border-white/[0.07] px-4 sm:px-6 flex items-center justify-between gap-8 transition-colors">
         {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
           onClick={resetFilters}
-          className="inline-flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
         >
-          <span className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-400/35 flex items-center justify-center text-amber-400">
+          <span className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/35 dark:border-amber-400/35 flex items-center justify-center text-amber-600 dark:text-amber-400">
             <Tv className="w-4 h-4" />
           </span>
           <span>تلفاز العالم</span>
@@ -929,11 +1107,11 @@ export default function App() {
             onClick={() => handleNavTab('all')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'all' && !showRecentOnly
-                ? 'text-white border-amber-500'
-                : 'text-slate-400 border-transparent hover:text-white'
+                ? 'text-slate-900 dark:text-white border-amber-500 font-semibold'
+                : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <Globe2 className="w-4 h-4 text-amber-400/90" />
+            <Globe2 className="w-4 h-4 text-amber-500 dark:text-amber-400/90" />
             <span>القنوات</span>
           </button>
 
@@ -942,11 +1120,11 @@ export default function App() {
             onClick={() => handleNavTab('iptv')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'iptv'
-                ? 'text-indigo-200 border-indigo-400 font-semibold'
-                : 'text-slate-400 border-transparent hover:text-indigo-200'
+                ? 'text-indigo-700 dark:text-indigo-200 border-indigo-500 dark:border-indigo-400 font-semibold'
+                : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-indigo-700 dark:hover:text-indigo-200'
             }`}
           >
-            <MonitorPlay className="w-4 h-4 text-indigo-400" />
+            <MonitorPlay className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
             <span>IPTV</span>
           </button>
 
@@ -955,11 +1133,11 @@ export default function App() {
             onClick={() => handleNavTab('movies')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'movies'
-                ? 'text-sky-200 border-sky-400'
-                : 'text-slate-400 border-transparent hover:text-white'
+                ? 'text-sky-700 dark:text-sky-200 border-sky-500 dark:border-sky-400 font-semibold'
+                : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <Film className="w-4 h-4 text-sky-400/90" />
+            <Film className="w-4 h-4 text-sky-600 dark:text-sky-400/90" />
             <span>أفلام يوتيوب</span>
           </button>
 
@@ -968,11 +1146,11 @@ export default function App() {
             onClick={() => handleNavTab('matches')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'matches'
-                ? 'text-emerald-200 border-emerald-400'
-                : 'text-slate-400 border-transparent hover:text-white'
+                ? 'text-emerald-700 dark:text-emerald-200 border-emerald-500 dark:border-emerald-400 font-semibold'
+                : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <Trophy className="w-4 h-4 text-emerald-400/90" />
+            <Trophy className="w-4 h-4 text-emerald-600 dark:text-emerald-400/90" />
             <span>المباريات</span>
           </button>
 
@@ -981,11 +1159,11 @@ export default function App() {
             onClick={() => handleNavTab('favorites')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'favorites' && !showRecentOnly
-                ? 'text-white border-amber-500'
-                : 'text-slate-400 border-transparent hover:text-white'
+                ? 'text-slate-900 dark:text-white border-amber-500 font-semibold'
+                : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <Heart className="w-4 h-4 text-rose-400/90" />
+            <Heart className="w-4 h-4 text-rose-500 dark:text-rose-400/90" />
             <span>المفضلة</span>
           </button>
         </nav>
@@ -1007,7 +1185,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setIsIptvAccountModalOpen(true)}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 dark:bg-indigo-500 hover:bg-indigo-500 dark:hover:bg-indigo-400 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Settings2 className="w-3.5 h-3.5" />
                 <span>حساب IPTV</span>
@@ -1016,7 +1194,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleRandomChannel}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 dark:bg-indigo-500 hover:bg-indigo-500 dark:hover:bg-indigo-400 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <MonitorPlay className="w-3.5 h-3.5" />
                 <span>تجربة البث المجاني</span>
@@ -1059,6 +1237,7 @@ export default function App() {
             }}
             onRefreshCategories={() => fetchIptvCategories(true)}
             onOpenAccountModal={() => setIsIptvAccountModalOpen(true)}
+            onSaveCredentials={handleSaveIptvData}
             isOpenMobile={isMobileSidebarOpen}
             onCloseMobile={() => setIsMobileSidebarOpen(false)}
           />
@@ -1084,6 +1263,8 @@ export default function App() {
           />
         ) : (
           <CountrySidebar
+            continents={meta?.continents || []}
+            arabRegions={meta?.arabRegions || []}
             countries={meta?.countries || []}
             totalChannels={meta?.totalChannels || 0}
             arabChannelCount={meta?.arabChannelCount || 0}
@@ -1133,9 +1314,9 @@ export default function App() {
                     ? tabId === 'matches'
                       ? 'bg-emerald-500 text-slate-950 font-semibold'
                       : tabId === 'iptv'
-                        ? 'bg-indigo-500 text-white font-semibold'
+                        ? 'bg-indigo-600 dark:bg-indigo-500 text-white font-semibold'
                         : 'bg-amber-500 text-slate-950 font-semibold'
-                    : 'bg-[#0F141D] text-slate-300 border border-white/[0.08]'
+                    : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/[0.08]'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
@@ -1146,12 +1327,12 @@ export default function App() {
 
           {/* Notice Banner */}
           {noticeMessage && (
-            <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-amber-200">
+            <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-200">
               <span>{noticeMessage}</span>
               <button
                 type="button"
                 onClick={() => setNoticeMessage(null)}
-                className="text-amber-300 hover:text-white shrink-0 cursor-pointer"
+                className="text-amber-700 dark:text-amber-300 hover:text-slate-950 dark:hover:text-white shrink-0 cursor-pointer"
               >
                 إغلاق
               </button>
@@ -1166,16 +1347,16 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setIsMobileSidebarOpen(true)}
-                  className="lg:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#131823] border border-white/[0.1] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
+                  className="lg:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white dark:bg-[#131823] border border-slate-200 dark:border-white/[0.1] text-xs font-medium text-slate-800 dark:text-white whitespace-nowrap shrink-0 cursor-pointer shadow-xs dark:shadow-none"
                 >
                   {activeTab === 'iptv' ? (
-                    <MonitorPlay className="w-3.5 h-3.5 text-indigo-400" />
+                    <MonitorPlay className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
                   ) : activeTab === 'matches' ? (
-                    <Trophy className="w-3.5 h-3.5 text-emerald-400" />
+                    <Trophy className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   ) : activeTab === 'movies' ? (
-                    <Film className="w-3.5 h-3.5 text-sky-400" />
+                    <Film className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
                   ) : (
-                    <Globe2 className="w-3.5 h-3.5 text-amber-400" />
+                    <Globe2 className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                   )}
                   <span>
                     {activeTab === 'iptv'
@@ -1184,15 +1365,15 @@ export default function App() {
                         ? 'اختر البطولة'
                         : activeTab === 'movies'
                           ? 'أقسام أفلام يوتيوب'
-                          : 'اختر الدولة'}
+                          : 'القارات والأقاليم'}
                   </span>
                 </button>
 
                 <div>
-                  <h2 dir="auto" className="font-display text-lg sm:text-xl font-semibold text-white">
+                  <h2 dir="auto" className="font-display text-lg sm:text-xl font-semibold text-slate-900 dark:text-white">
                     {activeSectionTitle}
                   </h2>
-                  <p className="text-xs text-slate-400 tabular-nums mt-0.5">
+                  <p className="text-xs text-slate-600 dark:text-slate-400 tabular-nums mt-0.5">
                     {activeTab === 'iptv'
                       ? !iptvStatus.connected
                         ? 'اربط اشتراك Xtream IPTV الخاص بك للتصفح والمشاهدة المباشرة'
@@ -1217,20 +1398,20 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Search + Contextual Action Filters */}
+              {/* Search + Contextual Action Filters + Theme Switch */}
               <div className="flex flex-wrap items-center gap-2">
                 {activeTab === 'matches' && (
-                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0D1A16] border border-emerald-500/30 text-xs text-emerald-300 whitespace-nowrap shrink-0">
-                    <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-50 dark:bg-[#0D1A16] border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 whitespace-nowrap shrink-0">
+                    <Clock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                     <span>توقيت مكة الآن:</span>
-                    <span className="font-mono tabular-nums font-semibold text-white">
+                    <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
                       {meccaClock}
                     </span>
                   </div>
                 )}
 
                 {(activeTab !== 'iptv' || iptvStatus.connected) && (
-                  <div className="relative flex-1 sm:flex-initial sm:w-60">
+                  <div className="relative flex-1 sm:flex-initial sm:w-56">
                     <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
@@ -1245,7 +1426,7 @@ export default function App() {
                               ? 'ابحث عن فيلم على يوتيوب...'
                               : 'ابحث باسم القناة أو الدولة...'
                       }
-                      className="w-full bg-[#0F141D] border border-white/[0.09] rounded-lg pr-9 pl-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60"
+                      className="w-full bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.09] rounded-lg pr-9 pl-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-amber-500/70"
                     />
                   </div>
                 )}
@@ -1261,12 +1442,29 @@ export default function App() {
                       }}
                       className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         selectedCountry === 'ARAB'
-                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                          : 'bg-[#0F141D] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/45 font-semibold'
+                          : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.2]'
                       }`}
                     >
-                      الدول العربية
+                      القنوات العربية
                     </button>
+
+                    <select
+                      aria-label="تصفية حسب اللغة"
+                      value={selectedLanguage}
+                      onChange={(e) => {
+                        setSelectedLanguage(e.target.value);
+                        setPage(1);
+                      }}
+                      className="px-2.5 py-2 rounded-lg text-xs font-medium bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.2] focus:outline-none focus:border-amber-500/70 cursor-pointer"
+                    >
+                      <option value="all">جميع اللغات</option>
+                      {meta?.languages?.map((lang) => (
+                        <option key={lang.code} value={lang.code}>
+                          {lang.nameAr} ({lang.channelCount.toLocaleString('en-US')})
+                        </option>
+                      ))}
+                    </select>
 
                     <button
                       type="button"
@@ -1276,8 +1474,8 @@ export default function App() {
                       }}
                       className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         showRecentOnly
-                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                          : 'bg-[#0F141D] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/45 font-semibold'
+                          : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.2]'
                       }`}
                     >
                       السجل
@@ -1291,8 +1489,8 @@ export default function App() {
                       }}
                       className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         hdOnly
-                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                          : 'bg-[#0F141D] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/45 font-semibold'
+                          : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.2]'
                       }`}
                     >
                       جودة HD
@@ -1306,22 +1504,37 @@ export default function App() {
                       }}
                       className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         httpsOnly
-                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                          : 'bg-[#0F141D] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/45 font-semibold'
+                          : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.2]'
                       }`}
                     >
                       بث مباشر سريع
                     </button>
 
-                    <div className="flex items-center p-1 bg-[#0F141D] border border-white/[0.08] rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStableOnly((v) => !v);
+                        setPage(1);
+                      }}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        stableOnly
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/45 font-semibold'
+                          : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.2]'
+                      }`}
+                    >
+                      الأكثر استقراراً
+                    </button>
+
+                    <div className="flex items-center p-1 bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.08] rounded-lg">
                       <button
                         type="button"
                         onClick={() => setViewMode('grid')}
                         aria-label="عرض شبكي"
                         className={`p-1.5 rounded-md transition-colors cursor-pointer ${
                           viewMode === 'grid'
-                            ? 'bg-white/10 text-white'
-                            : 'text-slate-400 hover:text-white'
+                            ? 'bg-slate-900/10 dark:bg-white/10 text-slate-900 dark:text-white'
+                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                         }`}
                       >
                         <LayoutGrid className="w-3.5 h-3.5" />
@@ -1332,8 +1545,8 @@ export default function App() {
                         aria-label="عرض قائمة"
                         className={`p-1.5 rounded-md transition-colors cursor-pointer ${
                           viewMode === 'list'
-                            ? 'bg-white/10 text-white'
-                            : 'text-slate-400 hover:text-white'
+                            ? 'bg-slate-900/10 dark:bg-white/10 text-slate-900 dark:text-white'
+                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                         }`}
                       >
                         <List className="w-3.5 h-3.5" />
@@ -1341,21 +1554,42 @@ export default function App() {
                     </div>
                   </>
                 )}
+
+                {/* Day / Night Mode Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                  aria-label={theme === 'dark' ? 'التبديل إلى الوضع النهاري' : 'التبديل إلى الوضع الليلي'}
+                  title={theme === 'dark' ? 'الوضع النهاري' : 'الوضع الليلي'}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/[0.08] hover:border-amber-500/50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {theme === 'dark' ? (
+                    <>
+                      <Sun className="w-3.5 h-3.5 text-amber-400" />
+                      <span>نهاري</span>
+                    </>
+                  ) : (
+                    <>
+                      <Moon className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>ليلي</span>
+                    </>
+                  )}
+                </button>
               </div>
             </div>
 
             {/* Content Classification Bar */}
             {activeTab !== 'movies' && activeTab !== 'matches' && activeTab !== 'iptv' && (
-              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0B0E14] border border-white/[0.07]">
+              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-white dark:bg-[#0B0E14] border border-slate-200 dark:border-white/[0.07]">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs text-slate-400 ml-1 whitespace-nowrap">تصنيف المحتوى:</span>
+                  <span className="text-xs text-slate-500 dark:text-slate-400 ml-1 whitespace-nowrap">تصنيف المحتوى:</span>
                   <button
                     type="button"
                     onClick={() => handleRatingFilterChange('all')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       contentRatingFilter === 'all'
-                        ? 'bg-white/15 text-white'
-                        : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
+                        ? 'bg-slate-900/10 dark:bg-white/15 text-slate-900 dark:text-white font-semibold'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/[0.05]'
                     }`}
                   >
                     الكل
@@ -1365,28 +1599,16 @@ export default function App() {
                     onClick={() => handleRatingFilterChange('movies_clips')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       contentRatingFilter === 'movies_clips'
-                        ? 'bg-sky-500/20 text-sky-300 border-sky-400/60 font-semibold'
-                        : 'bg-[#0E1821] text-sky-300/85 border-sky-500/30 hover:border-sky-400/55'
+                        ? 'bg-sky-500/15 dark:bg-sky-500/20 text-sky-700 dark:text-sky-300 border-sky-500/60 dark:border-sky-400/60 font-semibold'
+                        : 'bg-sky-50 dark:bg-[#0E1821] text-sky-700 dark:text-sky-300/85 border-sky-300 dark:border-sky-500/30 hover:border-sky-400/70'
                     }`}
                   >
                     قنوات أفلام ومقاطع
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleRatingFilterChange('geo_restricted')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      contentRatingFilter === 'geo_restricted'
-                        ? 'bg-violet-500/20 text-violet-200 border-violet-400/65 font-semibold'
-                        : 'bg-[#141122] text-violet-300/90 border-violet-500/30 hover:border-violet-400/60'
-                    }`}
-                  >
-                    مشفرة إقليمياً (مفتوحة بدول أخرى)
-                  </button>
                 </div>
 
-                <span className="text-[11px] text-slate-500">
-                  تمييز الألوان: <span className="text-sky-400">سماوي للأفلام والمقاطع</span> ·{' '}
-                  <span className="text-violet-400">بنفسجي للمشفرة إقليمياً والمفتوحة ببعض الدول</span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-500">
+                  تمييز الألوان: <span className="text-sky-600 dark:text-sky-400 font-medium">سماوي للأفلام والمقاطع</span>
                 </span>
               </div>
             )}
@@ -1394,7 +1616,7 @@ export default function App() {
             {/* Matches Date / Status / League Filter Bars */}
             {activeTab === 'matches' ? (
               <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0B0E14] border border-white/[0.07]">
+                <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-white dark:bg-[#0B0E14] border border-slate-200 dark:border-white/[0.07]">
                   <div className="flex items-center gap-1.5 overflow-x-auto">
                     {(
                       [
@@ -1412,7 +1634,7 @@ export default function App() {
                         className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           matchDatePreset === presetId
                             ? 'bg-emerald-500 text-slate-950 font-semibold'
-                            : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                            : 'bg-slate-50 dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/[0.08] hover:border-emerald-400/60'
                         }`}
                       >
                         {label}
@@ -1435,8 +1657,8 @@ export default function App() {
                         onClick={() => setMatchStatusFilter(statusId)}
                         className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           matchStatusFilter === statusId
-                            ? 'bg-white/15 text-white font-semibold'
-                            : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
+                            ? 'bg-slate-900/10 dark:bg-white/15 text-slate-900 dark:text-white font-semibold'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/[0.05]'
                         }`}
                       >
                         {label}
@@ -1452,7 +1674,7 @@ export default function App() {
                     className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       selectedLeague === 'all'
                         ? 'bg-emerald-500 text-slate-950 font-semibold'
-                        : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                        : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/[0.08] hover:border-emerald-400/60'
                     }`}
                   >
                     <span>جميع البطولات</span>
@@ -1471,7 +1693,7 @@ export default function App() {
                         className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           active
                             ? 'bg-emerald-500 text-slate-950 font-semibold'
-                            : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                            : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/[0.08] hover:border-emerald-400/60'
                         }`}
                       >
                         <span>{lg.nameAr}</span>
@@ -1498,7 +1720,7 @@ export default function App() {
                       className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         active
                           ? 'bg-sky-500 text-slate-950 font-semibold'
-                          : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-sky-400/40'
+                          : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/[0.08] hover:border-sky-400/60'
                       }`}
                     >
                       {genre.label}
@@ -1517,19 +1739,15 @@ export default function App() {
                   className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     selectedCategory === 'all'
                       ? 'bg-amber-500 text-slate-950 font-semibold'
-                      : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
+                      : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.2]'
                   }`}
                 >
-                  جميع التصنيفات
+                  جميع الباقات
                 </button>
 
                 {meta?.categories.map((cat) => {
                   const active = selectedCategory === cat.id;
-                  const isGeoCat = cat.id === 'geo_restricted';
-                  const isSportsPriorityCat =
-                    cat.id === 'sport' ||
-                    cat.id === 'bein_sports' ||
-                    cat.id === 'premier_league_free';
+                  const isSportsPriorityCat = cat.id === 'sport';
                   return (
                     <button
                       key={cat.id}
@@ -1542,28 +1760,20 @@ export default function App() {
                         active
                           ? isSportsPriorityCat
                             ? 'bg-emerald-500 text-slate-950 font-semibold'
-                            : isGeoCat
-                              ? 'bg-violet-500 text-white font-semibold'
-                              : 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'bg-amber-500 text-slate-950 font-semibold'
                           : isSportsPriorityCat
-                            ? 'bg-[#0D1E19] text-emerald-300 border border-emerald-500/40 hover:border-emerald-400/70'
-                            : isGeoCat
-                              ? 'bg-[#141122] text-violet-300 border border-violet-500/35 hover:border-violet-400/60'
-                              : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
+                            ? 'bg-emerald-50 dark:bg-[#0D1E19] text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 hover:border-emerald-500/70'
+                            : 'bg-white dark:bg-[#0F141D] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/[0.08] hover:border-slate-300 dark:hover:border-white/[0.2]'
                       }`}
                     >
                       <span>{cat.nameAr}</span>
                       <span
                         className={`font-mono tabular-nums text-[11px] ${
                           active
-                            ? isGeoCat
-                              ? 'text-violet-100'
-                              : 'text-slate-900/80'
+                            ? 'text-slate-900/80'
                             : isSportsPriorityCat
-                              ? 'text-emerald-300/80'
-                              : isGeoCat
-                                ? 'text-violet-300/75'
-                                : 'text-slate-500'
+                              ? 'text-emerald-600 dark:text-emerald-300/80'
+                              : 'text-slate-400 dark:text-slate-500'
                         }`}
                       >
                         {cat.channelCount.toLocaleString('en-US')}
@@ -1579,10 +1789,10 @@ export default function App() {
           {activeTab === 'matches' && matchesError && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
-                <h3 className="font-display text-sm font-semibold text-rose-200">
+                <h3 className="font-display text-sm font-semibold text-rose-700 dark:text-rose-200">
                   تعذر جلب مواعيد المباريات
                 </h3>
-                <p className="text-xs text-rose-300/80 mt-1">{matchesError}</p>
+                <p className="text-xs text-rose-600 dark:text-rose-300/80 mt-1">{matchesError}</p>
               </div>
               <button
                 type="button"
@@ -1598,10 +1808,10 @@ export default function App() {
           {activeTab === 'movies' && moviesError && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
-                <h3 className="font-display text-sm font-semibold text-rose-200">
+                <h3 className="font-display text-sm font-semibold text-rose-700 dark:text-rose-200">
                   تعذر جلب أفلام يوتيوب
                 </h3>
-                <p className="text-xs text-rose-300/80 mt-1">{moviesError}</p>
+                <p className="text-xs text-rose-600 dark:text-rose-300/80 mt-1">{moviesError}</p>
               </div>
               <button
                 type="button"
@@ -1617,10 +1827,10 @@ export default function App() {
           {activeTab !== 'movies' && activeTab !== 'matches' && activeTab !== 'iptv' && (metaError || channelsError) && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
-                <h3 className="font-display text-sm font-semibold text-rose-200">
+                <h3 className="font-display text-sm font-semibold text-rose-700 dark:text-rose-200">
                   تعذر جلب قائمة القنوات
                 </h3>
-                <p className="text-xs text-rose-300/80 mt-1">
+                <p className="text-xs text-rose-600 dark:text-rose-300/80 mt-1">
                   {metaError || channelsError}
                 </p>
               </div>
@@ -1643,6 +1853,7 @@ export default function App() {
             <IptvWorkspace
               status={iptvStatus}
               statusLoading={iptvStatusLoading}
+              savedHint={savedIptvHint}
               mediaType={iptvMediaType}
               categories={iptvCategories}
               selectedCategory={iptvSelectedCategory}
@@ -1656,6 +1867,8 @@ export default function App() {
               isAccountModalOpen={isIptvAccountModalOpen}
               onCloseAccountModal={() => setIsIptvAccountModalOpen(false)}
               onConnect={handleConnectIptv}
+              onSaveCredentials={handleSaveIptvData}
+              onForgetCredentials={handleForgetIptvData}
               onDisconnect={handleDisconnectIptv}
               onSelectCategory={(catId) => {
                 setIptvSelectedCategory(catId);
@@ -1674,23 +1887,23 @@ export default function App() {
                 {Array.from({ length: 6 }).map((_, idx) => (
                   <div
                     key={idx}
-                    className="h-[146px] rounded-xl bg-[#0F141D] border border-white/[0.06] animate-pulse p-4 flex flex-col justify-between"
+                    className="h-[146px] rounded-xl bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.06] animate-pulse p-4 flex flex-col justify-between"
                   >
-                    <div className="h-3 w-1/3 rounded bg-white/[0.06]" />
-                    <div className="h-8 w-full rounded bg-white/[0.05]" />
-                    <div className="h-3 w-1/2 rounded bg-white/[0.04]" />
+                    <div className="h-3 w-1/3 rounded bg-slate-200 dark:bg-white/[0.06]" />
+                    <div className="h-8 w-full rounded bg-slate-100 dark:bg-white/[0.05]" />
+                    <div className="h-3 w-1/2 rounded bg-slate-100 dark:bg-white/[0.04]" />
                   </div>
                 ))}
               </div>
             ) : !matchesData || matchesData.items.length === 0 ? (
-              <div className="bg-[#0F141D] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
-                <div className="w-12 h-12 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto mb-3 text-emerald-400">
+              <div className="bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.08] rounded-xl py-16 px-6 text-center">
+                <div className="w-12 h-12 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto mb-3 text-emerald-600 dark:text-emerald-400">
                   <Trophy className="w-5 h-5" />
                 </div>
-                <h3 className="font-display text-base font-semibold text-white">
+                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
                   لا توجد مباريات مجدولة ضمن هذا الفلتر حالياً
                 </h3>
-                <p className="text-xs text-slate-400 mt-1.5 max-w-md mx-auto">
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 max-w-md mx-auto">
                   بعض البطولات مثل دوري أبطال أوروبا أو الدوري المصري تُلعب في أيام محددة من الأسبوع. يمكنك عرض مباريات الأيام القادمة أو تصفح جميع البطولات.
                 </p>
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
@@ -1712,7 +1925,7 @@ export default function App() {
                       setDebouncedQuery('');
                       setMatchDatePreset('today');
                     }}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-white text-xs font-medium transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-white/10 dark:hover:bg-white/15 text-slate-800 dark:text-white text-xs font-medium transition-colors cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>إعادة ضبط الفلاتر</span>
@@ -1738,25 +1951,25 @@ export default function App() {
                 {Array.from({ length: 8 }).map((_, idx) => (
                   <div
                     key={idx}
-                    className="h-[268px] rounded-xl bg-[#0E1821] border border-sky-500/20 animate-pulse overflow-hidden"
+                    className="h-[268px] rounded-xl bg-white dark:bg-[#0E1821] border border-sky-200 dark:border-sky-500/20 animate-pulse overflow-hidden"
                   >
-                    <div className="aspect-video bg-white/[0.05]" />
+                    <div className="aspect-video bg-slate-200 dark:bg-white/[0.05]" />
                     <div className="p-3.5 space-y-2">
-                      <div className="h-4 w-3/4 rounded bg-white/[0.06]" />
-                      <div className="h-3 w-full rounded bg-white/[0.04]" />
+                      <div className="h-4 w-3/4 rounded bg-slate-200 dark:bg-white/[0.06]" />
+                      <div className="h-3 w-full rounded bg-slate-100 dark:bg-white/[0.04]" />
                     </div>
                   </div>
                 ))}
               </div>
             ) : moviesData.items.length === 0 ? (
-              <div className="bg-[#0F141D] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
-                <div className="w-12 h-12 rounded-full bg-sky-500/10 border border-sky-500/30 flex items-center justify-center mx-auto mb-3 text-sky-400">
+              <div className="bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.08] rounded-xl py-16 px-6 text-center">
+                <div className="w-12 h-12 rounded-full bg-sky-500/10 border border-sky-500/30 flex items-center justify-center mx-auto mb-3 text-sky-600 dark:text-sky-400">
                   <Film className="w-5 h-5" />
                 </div>
-                <h3 className="font-display text-base font-semibold text-white">
+                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
                   لا توجد أفلام مطابقة لبحثك
                 </h3>
-                <p className="text-xs text-slate-400 mt-1.5">
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1.5">
                   جرب تغيير التصنيف أو البحث بعنوان آخر.
                 </p>
                 <button
@@ -1788,7 +2001,7 @@ export default function App() {
                 </div>
 
                 {moviesData.totalPages > 1 && (
-                  <div className="flex items-center justify-between gap-4 pt-4 border-t border-white/[0.08]">
+                  <div className="flex items-center justify-between gap-4 pt-4 border-t border-slate-200 dark:border-white/[0.08]">
                     <button
                       type="button"
                       disabled={page <= 1}
@@ -1796,13 +2009,13 @@ export default function App() {
                         setPage((p) => Math.max(1, p - 1));
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F141D] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.08] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-slate-300 dark:hover:border-white/[0.2] cursor-pointer"
                     >
                       <ChevronRight className="w-4 h-4" />
                       <span>الصفحة السابقة</span>
                     </button>
 
-                    <span className="text-xs text-slate-400 font-mono tabular-nums">
+                    <span className="text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
                       صفحة {moviesData.page} من {moviesData.totalPages.toLocaleString('en-US')}
                     </span>
 
@@ -1813,7 +2026,7 @@ export default function App() {
                         setPage((p) => Math.min(moviesData.totalPages, p + 1));
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F141D] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.08] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-slate-300 dark:hover:border-white/[0.2] cursor-pointer"
                     >
                       <span>الصفحة التالية</span>
                       <ChevronLeft className="w-4 h-4" />
@@ -1827,29 +2040,29 @@ export default function App() {
               {Array.from({ length: 12 }).map((_, idx) => (
                 <div
                   key={idx}
-                  className="h-[136px] rounded-xl bg-[#0F141D] border border-white/[0.06] animate-pulse p-3.5 flex flex-col justify-between"
+                  className="h-[136px] rounded-xl bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.06] animate-pulse p-3.5 flex flex-col justify-between"
                 >
-                  <div className="h-12 w-16 rounded-lg bg-white/[0.05]" />
+                  <div className="h-12 w-16 rounded-lg bg-slate-200 dark:bg-white/[0.05]" />
                   <div className="space-y-2">
-                    <div className="h-4 w-3/4 rounded bg-white/[0.06]" />
-                    <div className="h-3 w-1/2 rounded bg-white/[0.04]" />
+                    <div className="h-4 w-3/4 rounded bg-slate-200 dark:bg-white/[0.06]" />
+                    <div className="h-3 w-1/2 rounded bg-slate-100 dark:bg-white/[0.04]" />
                   </div>
                 </div>
               ))}
             </div>
           ) : channelsData.items.length === 0 ? (
-            <div className="bg-[#0F141D] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
-              <div className="w-12 h-12 rounded-full bg-white/[0.04] border border-white/[0.08] flex items-center justify-center mx-auto mb-3 text-slate-400">
+            <div className="bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.08] rounded-xl py-16 px-6 text-center">
+              <div className="w-12 h-12 rounded-full bg-slate-100 dark:bg-white/[0.04] border border-slate-200 dark:border-white/[0.08] flex items-center justify-center mx-auto mb-3 text-slate-500 dark:text-slate-400">
                 <Tv className="w-5 h-5" />
               </div>
-              <h3 className="font-display text-base font-semibold text-white">
+              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
                 {showRecentOnly
                   ? 'لم تشاهد أي قناة بعد'
                   : activeTab === 'favorites'
                     ? 'قائمة المفضلة فارغة'
                     : 'لا توجد قنوات مطابقة لخيارات البحث'}
               </h3>
-              <p className="text-xs text-slate-400 mt-1.5 max-w-md mx-auto">
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 max-w-md mx-auto">
                 {showRecentOnly
                   ? 'اختر أي قناة من الدليل ليظهر سجل المشاهدة الخاص بك هنا.'
                   : activeTab === 'favorites'
@@ -1888,7 +2101,7 @@ export default function App() {
               </div>
 
               {channelsData.totalPages > 1 && (
-                <div className="flex items-center justify-between gap-4 pt-4 border-t border-white/[0.08]">
+                <div className="flex items-center justify-between gap-4 pt-4 border-t border-slate-200 dark:border-white/[0.08]">
                   <button
                     type="button"
                     disabled={page <= 1}
@@ -1896,13 +2109,13 @@ export default function App() {
                       setPage((p) => Math.max(1, p - 1));
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F141D] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.08] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-slate-300 dark:hover:border-white/[0.2] cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
                     <span>الصفحة السابقة</span>
                   </button>
 
-                  <span className="text-xs text-slate-400 font-mono tabular-nums">
+                  <span className="text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
                     صفحة {channelsData.page} من {channelsData.totalPages}
                   </span>
 
@@ -1913,7 +2126,7 @@ export default function App() {
                       setPage((p) => Math.min(channelsData.totalPages, p + 1));
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F141D] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white dark:bg-[#0F141D] border border-slate-200 dark:border-white/[0.08] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-slate-300 dark:hover:border-white/[0.2] cursor-pointer"
                   >
                     <span>الصفحة التالية</span>
                     <ChevronLeft className="w-4 h-4" />
@@ -1924,7 +2137,7 @@ export default function App() {
           )}
 
           {/* Quiet Footer */}
-          <footer className="pt-6 pb-4 border-t border-white/[0.06] flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
+          <footer className="pt-6 pb-4 border-t border-slate-200 dark:border-white/[0.06] flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
             <p>تلفاز العالم — القنوات التلفزيونية المباشرة، IPTV، أفلام يوتيوب والمباريات</p>
             {meta && (
               <p className="font-mono tabular-nums">

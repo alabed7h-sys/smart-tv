@@ -25,12 +25,12 @@ export function MovieCard({ movie, isActive, isLoadingStream, onSelect }: MovieC
       }}
       className={`group flex flex-col overflow-hidden rounded-xl border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
         isActive
-          ? 'bg-sky-500/12 border-sky-400/70'
-          : 'bg-[#0E1821] border-sky-500/25 hover:border-sky-400/60 hover:bg-[#13202B]'
+          ? 'bg-sky-50 dark:bg-sky-500/12 border-sky-500 dark:border-sky-400/70'
+          : 'bg-white dark:bg-[#0E1821] border-sky-200 dark:border-sky-500/25 hover:border-sky-400 dark:hover:border-sky-400/60 hover:bg-sky-50/50 dark:hover:bg-[#13202B]'
       }`}
     >
       {/* Poster 16:9 YouTube */}
-      <div className="relative aspect-video w-full bg-[#090D13] overflow-hidden border-b border-white/[0.06]">
+      <div className="relative aspect-video w-full bg-slate-900 dark:bg-[#090D13] overflow-hidden border-b border-slate-200 dark:border-white/[0.06]">
         {!imgFailed ? (
           <img
             src={movie.poster}
@@ -41,9 +41,9 @@ export function MovieCard({ movie, isActive, isLoadingStream, onSelect }: MovieC
             className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
           />
         ) : (
-          <div className="h-full w-full flex flex-col items-center justify-center p-4 text-center bg-gradient-to-br from-[#111926] to-[#0A0E14]">
-            <Film className="w-8 h-8 text-sky-400/60 mb-2" />
-            <span className="text-xs font-medium text-slate-400 line-clamp-2">
+          <div className="h-full w-full flex flex-col items-center justify-center p-4 text-center bg-gradient-to-br from-slate-800 to-slate-950 dark:from-[#111926] dark:to-[#0A0E14]">
+            <Film className="w-8 h-8 text-sky-400/70 mb-2" />
+            <span className="text-xs font-medium text-slate-300 dark:text-slate-400 line-clamp-2">
               {movie.title}
             </span>
           </div>
@@ -64,17 +64,17 @@ export function MovieCard({ movie, isActive, isLoadingStream, onSelect }: MovieC
         <div className="space-y-1">
           <h3
             dir="auto"
-            className="font-display text-sm font-semibold text-white line-clamp-2 leading-snug group-hover:text-sky-300 transition-colors"
+            className="font-display text-sm font-semibold text-slate-900 dark:text-white line-clamp-2 leading-snug group-hover:text-sky-700 dark:group-hover:text-sky-300 transition-colors"
           >
             {movie.title}
           </h3>
           {movie.channelName ? (
-            <p dir="auto" className="text-xs text-slate-400 truncate">
+            <p dir="auto" className="text-xs text-slate-500 dark:text-slate-400 truncate">
               {movie.channelName}
               {movie.publishedLabelAr ? ` · ${movie.publishedLabelAr}` : movie.year ? ` · ${movie.year}` : ''}
             </p>
           ) : movie.description ? (
-            <p dir="auto" className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+            <p dir="auto" className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 leading-relaxed">
               {movie.description}
             </p>
           ) : (
@@ -84,11 +84,11 @@ export function MovieCard({ movie, isActive, isLoadingStream, onSelect }: MovieC
           )}
         </div>
 
-        <div className="flex items-center justify-between pt-2 border-t border-white/[0.06] text-[11px] text-slate-400">
+        <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-white/[0.06] text-[11px] text-slate-500 dark:text-slate-400">
           <span className="font-mono tabular-nums">
             {movie.downloads > 0 ? `${movie.downloads.toLocaleString('en-US')} مشاهدة` : 'يوتيوب'}
           </span>
-          <span className="inline-flex items-center gap-1 font-medium text-sky-300 group-hover:text-sky-200">
+          <span className="inline-flex items-center gap-1 font-medium text-sky-700 dark:text-sky-300 group-hover:text-sky-800 dark:group-hover:text-sky-200">
             <Play className="w-3 h-3" />
             <span>{isLoadingStream ? 'جاري التجهيز...' : isActive ? 'يعمل الآن' : 'شاهد الفيلم'}</span>
           </span>
