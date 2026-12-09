@@ -9,16 +9,18 @@ import {
   Heart,
   Loader2,
   Maximize,
+  Minimize,
   PictureInPicture2,
   Play,
   Pause,
   RefreshCw,
   Shuffle,
+  Tv,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { getCategoryNameAr } from '../data/translations';
-import type { FreeMovie, MovieStreamInfo, TvChannel } from '../types/tv';
+import type { ActiveIptvPlayback, FreeMovie, MovieStreamInfo, TvChannel } from '../types/tv';
 import { ChannelLogo } from './ChannelLogo';
 
 export interface ActiveMoviePlayback {
@@ -29,6 +31,7 @@ export interface ActiveMoviePlayback {
 interface TvPlayerStageProps {
   channel: TvChannel | null;
   activeMovie: ActiveMoviePlayback | null;
+  activeIptv: ActiveIptvPlayback | null;
   isFavorite: boolean;
   onToggleFavorite: (channelId: string) => void;
   onNextChannel: () => void;
@@ -39,15 +42,41 @@ interface TvPlayerStageProps {
 
 type PlaybackState = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
+interface WebkitFullscreenElement extends HTMLDivElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+interface WebkitFullscreenDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+
+interface WebkitVideoElement extends HTMLVideoElement {
+  webkitEnterFullscreen?: () => void;
+}
+
 const STANDBY_IMAGE = '/src/assets/images/broadcast_standby_stage_1796499004806.jpg';
 
 function isYoutubeEmbedUrl(url: string): boolean {
   return url.startsWith('https://www.youtube.com/embed/');
 }
 
+function formatMediaTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
 export function TvPlayerStage({
   channel,
   activeMovie,
+  activeIptv,
   isFavorite,
   onToggleFavorite,
   onNextChannel,
@@ -57,6 +86,7 @@ export function TvPlayerStage({
 }: TvPlayerStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const stageSectionRef = useRef<HTMLElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const failedStreamKeysRef = useRef<Set<string>>(new Set());
 
@@ -67,11 +97,40 @@ export function TvPlayerStage({
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(0.85);
   const [retrySeed, setRetrySeed] = useState(0);
+  const [standbyImgFailed, setStandbyImgFailed] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+
+  // Track native fullscreen changes and Escape key for pseudo-fullscreen fallback
+  useEffect(() => {
+    const doc = document as WebkitFullscreenDocument;
+    const handleFsChange = () => {
+      const active = Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
+      setIsNativeFullscreen(active);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsPseudoFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    document.addEventListener('webkitfullscreenchange', handleFsChange);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      document.removeEventListener('webkitfullscreenchange', handleFsChange);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
 
   // Reset stream index & proxy mode when channel changes
   useEffect(() => {
     setStreamIndex(0);
     setErrorMessage(null);
+    setCurrentTime(0);
+    setDuration(0);
     if (channel && channel.streams[0]) {
       const shouldStartProxied =
         window.location.protocol === 'https:' && !channel.streams[0].isHttps;
@@ -81,17 +140,26 @@ export function TvPlayerStage({
     }
   }, [channel?.id]);
 
+  // Reset time state when switching IPTV media
+  useEffect(() => {
+    setErrorMessage(null);
+    setCurrentTime(0);
+    setDuration(0);
+  }, [activeIptv?.id, activeIptv?.streamUrl]);
+
   const activeStream = channel ? channel.streams[streamIndex] || channel.streams[0] : null;
   const isMovieMode = Boolean(activeMovie);
+  const isIptvMode = Boolean(activeIptv);
+
   const activeYoutubeUrl =
     activeMovie && isYoutubeEmbedUrl(activeMovie.stream.streamUrl)
       ? activeMovie.stream.streamUrl
-      : !activeMovie && activeStream && isYoutubeEmbedUrl(activeStream.url)
+      : !activeMovie && !activeIptv && activeStream && isYoutubeEmbedUrl(activeStream.url)
         ? activeStream.url
         : null;
   const isYoutubePlayback = Boolean(activeYoutubeUrl);
   const isYoutubeMovie = Boolean(activeMovie && isYoutubePlayback);
-  const hasMedia = Boolean(activeMovie || (channel && activeStream));
+  const hasMedia = Boolean(activeIptv || activeMovie || (channel && activeStream));
 
   useEffect(() => {
     const video = videoRef.current;
@@ -129,13 +197,118 @@ export function TvPlayerStage({
     const handlePause = () => {
       if (!cancelled && !video.ended) setPlaybackState('paused');
     };
+    const handleTimeUpdate = () => {
+      if (!cancelled) setCurrentTime(video.currentTime || 0);
+    };
+    const handleDurationChange = () => {
+      if (!cancelled && Number.isFinite(video.duration)) {
+        setDuration(video.duration);
+      }
+    };
 
     video.addEventListener('playing', handlePlaying);
     video.addEventListener('waiting', handleWaiting);
     video.addEventListener('pause', handlePause);
+    video.addEventListener('timeupdate', handleTimeUpdate);
+    video.addEventListener('durationchange', handleDurationChange);
 
-    // Live TV Stream Playback
-    if (!channel || !activeStream) return;
+    // Case A: Xtream IPTV Playback (Live / VOD Movie / Series Episode)
+    if (activeIptv) {
+      const targetUrl = activeIptv.streamUrl;
+      const ext = activeIptv.extension.toLowerCase();
+      const isDirectVideo =
+        ['mp4', 'mkv', 'webm', 'ogg', 'mov'].includes(ext) &&
+        !/\.m3u8(\?|$)/i.test(targetUrl);
+
+      if (!isDirectVideo && Hls.isSupported()) {
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: activeIptv.isLive,
+          maxBufferLength: activeIptv.isLive ? 30 : 45,
+          manifestLoadingTimeOut: 15000,
+          levelLoadingTimeOut: 15000,
+        });
+        hlsRef.current = hls;
+        hls.loadSource(targetUrl);
+        hls.attachMedia(video);
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (cancelled) return;
+          video.volume = volume;
+          video.muted = isMuted;
+          video.play().catch(() => {
+            if (!cancelled) {
+              video.muted = true;
+              setIsMuted(true);
+              video.play().catch(() => {
+                if (!cancelled) setPlaybackState('paused');
+              });
+            }
+          });
+        });
+
+        let mediaRecoverAttempts = 0;
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (cancelled || !data.fatal) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoverAttempts < 2) {
+            mediaRecoverAttempts++;
+            hls.recoverMediaError();
+            return;
+          }
+          cleanupHls();
+          setPlaybackState('error');
+          setErrorMessage('تعذر تشغيل بث IPTV من هذا الخادم حالياً. جرب إعادة المحاولة أو اختيار محتوى آخر.');
+        });
+      } else {
+        video.src = targetUrl;
+        video.volume = volume;
+        video.muted = isMuted;
+        const onError = () => {
+          if (!cancelled) {
+            setPlaybackState('error');
+            setErrorMessage(
+              ext === 'mkv'
+                ? 'تعذر تشغيل ملف MKV مباشرة داخل هذا المتصفح، أو تعذر الوصول لرابط الخادم.'
+                : 'تعذر تشغيل ملف الفيديو من خادم IPTV حالياً.',
+            );
+          }
+        };
+        video.addEventListener('error', onError, { once: true });
+        video.play().catch(() => {
+          if (!cancelled) {
+            video.muted = true;
+            setIsMuted(true);
+            video.play().catch(() => {
+              if (!cancelled) setPlaybackState('paused');
+            });
+          }
+        });
+      }
+
+      return () => {
+        cancelled = true;
+        video.removeEventListener('playing', handlePlaying);
+        video.removeEventListener('waiting', handleWaiting);
+        video.removeEventListener('pause', handlePause);
+        video.removeEventListener('timeupdate', handleTimeUpdate);
+        video.removeEventListener('durationchange', handleDurationChange);
+        cleanupHls();
+        video.removeAttribute('src');
+        video.load();
+      };
+    }
+
+    // Case B: Public Live TV Stream Playback
+    if (!channel || !activeStream) {
+      return () => {
+        cancelled = true;
+        video.removeEventListener('playing', handlePlaying);
+        video.removeEventListener('waiting', handleWaiting);
+        video.removeEventListener('pause', handlePause);
+        video.removeEventListener('timeupdate', handleTimeUpdate);
+        video.removeEventListener('durationchange', handleDurationChange);
+      };
+    }
 
     const streamUrl = useProxy
       ? `/api/stream-proxy?streamId=${encodeURIComponent(activeStream.id)}`
@@ -230,11 +403,21 @@ export function TvPlayerStage({
       video.removeEventListener('playing', handlePlaying);
       video.removeEventListener('waiting', handleWaiting);
       video.removeEventListener('pause', handlePause);
+      video.removeEventListener('timeupdate', handleTimeUpdate);
+      video.removeEventListener('durationchange', handleDurationChange);
       cleanupHls();
       video.removeAttribute('src');
       video.load();
     };
-  }, [channel?.id, activeStream?.id, isYoutubePlayback, useProxy, retrySeed]);
+  }, [
+    channel?.id,
+    activeStream?.id,
+    activeIptv?.id,
+    activeIptv?.streamUrl,
+    isYoutubePlayback,
+    useProxy,
+    retrySeed,
+  ]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -266,19 +449,73 @@ export function TvPlayerStage({
     }
   };
 
+  const handleSeek = (nextTime: number) => {
+    const video = videoRef.current;
+    if (!video || !Number.isFinite(nextTime)) return;
+    video.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  };
+
   const toggleFullscreen = () => {
-    const el = containerRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else {
-      el.requestFullscreen().catch(() => {});
+    const doc = document as WebkitFullscreenDocument;
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      if (typeof doc.exitFullscreen === 'function') {
+        doc.exitFullscreen().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === 'function') {
+        Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+      }
+      return;
     }
+
+    if (isPseudoFullscreen) {
+      setIsPseudoFullscreen(false);
+      return;
+    }
+
+    const el = (stageSectionRef.current || containerRef.current) as WebkitFullscreenElement | null;
+    const video = videoRef.current as WebkitVideoElement | null;
+
+    if (el && typeof el.requestFullscreen === 'function') {
+      el.requestFullscreen().catch(() => {
+        setIsPseudoFullscreen(true);
+      });
+      return;
+    }
+
+    if (el && typeof el.webkitRequestFullscreen === 'function') {
+      try {
+        Promise.resolve(el.webkitRequestFullscreen()).catch(() => {
+          setIsPseudoFullscreen(true);
+        });
+      } catch {
+        setIsPseudoFullscreen(true);
+      }
+      return;
+    }
+
+    if (video && typeof video.webkitEnterFullscreen === 'function') {
+      try {
+        video.webkitEnterFullscreen();
+        return;
+      } catch {
+        // Fall through to pseudo-fullscreen
+      }
+    }
+
+    setIsPseudoFullscreen(true);
   };
 
   const togglePip = () => {
     const video = videoRef.current;
-    if (!video || !document.pictureInPictureEnabled) return;
+    if (
+      !video ||
+      typeof document === 'undefined' ||
+      !('pictureInPictureEnabled' in document) ||
+      !document.pictureInPictureEnabled ||
+      typeof video.requestPictureInPicture !== 'function'
+    ) {
+      return;
+    }
     if (document.pictureInPictureElement) {
       document.exitPictureInPicture().catch(() => {});
     } else {
@@ -294,34 +531,57 @@ export function TvPlayerStage({
     setUseProxy(window.location.protocol === 'https:' && !nextStream.isHttps);
   };
 
+  const isAnyFullscreen = isNativeFullscreen || isPseudoFullscreen;
+  const canSeekVod =
+    Boolean(activeIptv && !activeIptv.isLive) && Number.isFinite(duration) && duration > 0;
+  const supportsPip =
+    typeof document !== 'undefined' &&
+    'pictureInPictureEnabled' in document &&
+    Boolean(document.pictureInPictureEnabled);
+
   return (
     <section
+      ref={stageSectionRef}
       aria-label="مشغل البث المباشر والأفلام"
-      className="bg-[#11151C] border border-white/[0.08] rounded-xl overflow-hidden"
+      className={
+        isPseudoFullscreen
+          ? 'fixed inset-0 z-50 bg-[#05070A] flex flex-col justify-between overflow-hidden'
+          : 'bg-[#0D1118] border border-white/[0.08] rounded-2xl overflow-hidden shadow-2xl shadow-black/40'
+      }
     >
       {/* 16:9 Broadcast Stage */}
       <div
         ref={containerRef}
-        className="relative aspect-video w-full bg-[#06080B] overflow-hidden"
+        className={
+          isPseudoFullscreen
+            ? 'relative flex-1 w-full bg-black overflow-hidden flex items-center justify-center'
+            : 'relative aspect-video w-full bg-[#05070A] overflow-hidden'
+        }
       >
         {!hasMedia ? (
           <div className="relative h-full w-full">
-            <img
-              src={STANDBY_IMAGE}
-              alt="استوديو البث التلفزيوني العالمي"
-              className="h-full w-full object-cover opacity-80"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#090B0F] via-[#090B0F]/65 to-black/30" />
+            {!standbyImgFailed ? (
+              <img
+                src={STANDBY_IMAGE}
+                alt="استوديو البث التلفزيوني العالمي"
+                referrerPolicy="no-referrer"
+                onError={() => setStandbyImgFailed(true)}
+                className="h-full w-full object-cover opacity-75"
+              />
+            ) : (
+              <div className="h-full w-full bg-gradient-to-br from-[#121824] via-[#0B0F16] to-[#06080C]" />
+            )}
+            <div className="absolute inset-0 bg-gradient-to-t from-[#07090D] via-[#07090D]/70 to-black/30" />
             <div className="absolute inset-0 flex flex-col justify-end p-6 sm:p-8 lg:p-10">
-              <div className="max-w-xl space-y-3">
-                <p className="text-xs font-medium text-amber-400">
-                  دليل القنوات وأفلام يوتيوب حول العالم
+              <div className="max-w-2xl space-y-3">
+                <p className="text-xs font-medium text-amber-400 tracking-wide">
+                  استوديو البث المباشر · IPTV · أفلام يوتيوب · المباريات
                 </p>
                 <h1 className="font-display text-2xl sm:text-3xl font-bold text-white leading-snug text-balance">
-                  اختر أي قناة أو فيلم يوتيوب لبدء المشاهدة المباشرة
+                  اختر أي قناة أو سيرفر IPTV أو فيلم لبدء البث الفوري
                 </h1>
-                <p className="text-sm text-slate-300 leading-relaxed">
-                  تصفح آلاف القنوات المجانية مصنفة حسب الدولة والتصنيف، أو شاهد أفلام يوتيوب العربية والأمريكية والفرنسية والإيطالية الكاملة.
+                <p className="text-sm text-slate-300 leading-relaxed max-w-xl">
+                  منصة موحدة تجمع القنوات العالمية والعربية المجانية، واشتراك IPTV الخاص بك بكامل تصنيفاته، ومواعيد المباريات المباشرة بتوقيت مكة.
                 </p>
                 <div className="pt-2">
                   <button
@@ -358,12 +618,14 @@ export function TvPlayerStage({
             {playbackState === 'loading' && (
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/55 backdrop-blur-[2px] pointer-events-none">
                 <Loader2 className="w-9 h-9 text-amber-400 animate-spin mb-3" />
-                <p className="text-sm font-medium text-slate-200">
-                  {activeMovie
-                    ? `جاري تحميل فيلم ${activeMovie.movie.title}...`
-                    : `جاري الاتصال ببث ${channel?.name}...`}
+                <p className="text-sm font-medium text-slate-200 px-4 text-center">
+                  {activeIptv
+                    ? `جاري تشغيل ${activeIptv.title}...`
+                    : activeMovie
+                      ? `جاري تحميل فيلم ${activeMovie.movie.title}...`
+                      : `جاري الاتصال ببث ${channel?.name}...`}
                 </p>
-                {!isMovieMode && useProxy && (
+                {!isMovieMode && !isIptvMode && useProxy && (
                   <p className="text-xs text-slate-400 mt-1">
                     جاري التمرير عبر خادم البث الآمن
                   </p>
@@ -373,7 +635,7 @@ export function TvPlayerStage({
 
             {/* Error Overlay */}
             {playbackState === 'error' && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090B0F]/92 p-6 text-center">
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#07090D]/92 p-6 text-center">
                 <div className="w-12 h-12 rounded-full bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 mb-3">
                   <AlertTriangle className="w-6 h-6" />
                 </div>
@@ -393,7 +655,7 @@ export function TvPlayerStage({
                     <span>إعادة المحاولة</span>
                   </button>
 
-                  {!isMovieMode && channel && channel.streams.length > 1 && (
+                  {!isMovieMode && !isIptvMode && channel && channel.streams.length > 1 && (
                     <button
                       type="button"
                       onClick={() =>
@@ -405,17 +667,17 @@ export function TvPlayerStage({
                     </button>
                   )}
 
-                  {!isMovieMode && (
+                  {!isMovieMode && (channel || isIptvMode) && (
                     <button
                       type="button"
                       onClick={onNextChannel}
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/15 hover:bg-white/5 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <span>القناة التالية</span>
+                      <span>التالي</span>
                     </button>
                   )}
 
-                  {!isMovieMode && channel?.website && (
+                  {!isMovieMode && !isIptvMode && channel?.website && (
                     <a
                       href={channel.website}
                       target="_blank"
@@ -433,12 +695,67 @@ export function TvPlayerStage({
         )}
       </div>
 
-      {/* Player Telemetry & Controls Bar */}
+      {/* VOD Seek Bar when watching IPTV VOD Movie / Episode */}
+      {canSeekVod && (
+        <div className="px-4 sm:px-5 pt-2.5 pb-1 border-t border-white/[0.06] bg-[#0B0E14] flex items-center gap-3">
+          <span className="font-mono tabular-nums text-[11px] text-slate-300 w-14 text-right shrink-0">
+            {formatMediaTime(currentTime)}
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={Math.floor(duration)}
+            step={1}
+            value={Math.min(Math.floor(currentTime), Math.floor(duration))}
+            onChange={(e) => handleSeek(Number(e.target.value))}
+            aria-label="تقديم أو ترجيع الفيديو"
+            className="flex-1 h-1.5 accent-indigo-400 cursor-pointer"
+          />
+          <span className="font-mono tabular-nums text-[11px] text-slate-400 w-14 text-left shrink-0">
+            {formatMediaTime(duration)}
+          </span>
+        </div>
+      )}
+
+      {/* Player Controls Bar */}
       {hasMedia && (
-        <div className="border-t border-white/[0.08] px-4 py-3.5 sm:px-5 flex flex-col gap-3">
+        <div className="border-t border-white/[0.08] px-4 py-3.5 sm:px-5 flex flex-col gap-3 bg-[#0D1118]">
           <div className="flex flex-wrap items-center justify-between gap-4">
             {/* Active Media Identity */}
-            {activeMovie ? (
+            {activeIptv ? (
+              <div className="flex items-center gap-3.5 min-w-0">
+                <ChannelLogo src={activeIptv.poster} name={activeIptv.title} size="sm" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2.5">
+                    <h2 dir="auto" className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                      {activeIptv.title}
+                    </h2>
+                    {activeIptv.isLive && playbackState === 'playing' && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-400 whitespace-nowrap shrink-0">
+                        <span className="w-2 h-2 rounded-full bg-rose-500" aria-hidden="true" />
+                        <span>مباشر</span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400 mt-0.5">
+                    <span className="inline-flex items-center gap-1 text-indigo-300 font-medium">
+                      <Tv className="w-3 h-3" />
+                      <span>IPTV</span>
+                    </span>
+                    {activeIptv.subtitle && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate">{activeIptv.subtitle}</span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono uppercase text-slate-300">
+                      {activeIptv.extension}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ) : activeMovie ? (
               <div className="flex items-center gap-3.5 min-w-0">
                 <div className="h-10 w-12 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-300 shrink-0">
                   <Film className="w-5 h-5" />
@@ -556,71 +873,74 @@ export function TvPlayerStage({
                 </a>
               </div>
             ) : (
-            <div className="flex items-center gap-2 shrink-0 flex-wrap">
-              {!isYoutubePlayback && (
-                <>
-                  <button
-                    type="button"
-                    onClick={togglePlay}
-                    aria-label={playbackState === 'playing' ? 'إيقاف مؤقت' : 'تشغيل'}
-                    className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white transition-colors cursor-pointer"
-                  >
-                    {playbackState === 'playing' ? (
-                      <Pause className="w-4 h-4" />
-                    ) : (
-                      <Play className="w-4 h-4" />
-                    )}
-                  </button>
-
-                  <div className="flex items-center gap-1.5 bg-white/[0.04] border border-white/[0.06] rounded-lg px-2 py-1">
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {!isYoutubePlayback && (
+                  <>
                     <button
                       type="button"
-                      onClick={toggleMute}
-                      aria-label={isMuted ? 'إلغاء كتم الصوت' : 'كتم الصوت'}
-                      className="p-1 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                      onClick={togglePlay}
+                      aria-label={playbackState === 'playing' ? 'إيقاف مؤقت' : 'تشغيل'}
+                      className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white transition-colors cursor-pointer"
                     >
-                      {isMuted || volume === 0 ? (
-                        <VolumeX className="w-4 h-4" />
+                      {playbackState === 'playing' ? (
+                        <Pause className="w-4 h-4" />
                       ) : (
-                        <Volume2 className="w-4 h-4" />
+                        <Play className="w-4 h-4" />
                       )}
                     </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={isMuted ? 0 : volume}
-                      onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                      aria-label="مستوى الصوت"
-                      className="w-16 accent-amber-500 cursor-pointer"
-                    />
-                  </div>
-                </>
-              )}
 
-              {!isMovieMode && channel && (
-                <>
-                  <button
-                    type="button"
-                    onClick={onPrevChannel}
-                    title="القناة السابقة"
-                    aria-label="القناة السابقة"
-                    className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
+                    <div className="flex items-center gap-1.5 bg-white/[0.04] border border-white/[0.06] rounded-lg px-2 py-1">
+                      <button
+                        type="button"
+                        onClick={toggleMute}
+                        aria-label={isMuted ? 'إلغاء كتم الصوت' : 'كتم الصوت'}
+                        className="p-1 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                      >
+                        {isMuted || volume === 0 ? (
+                          <VolumeX className="w-4 h-4" />
+                        ) : (
+                          <Volume2 className="w-4 h-4" />
+                        )}
+                      </button>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={isMuted ? 0 : volume}
+                        onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                        aria-label="مستوى الصوت"
+                        className="w-16 accent-amber-500 cursor-pointer"
+                      />
+                    </div>
+                  </>
+                )}
 
-                  <button
-                    type="button"
-                    onClick={onNextChannel}
-                    title="القناة التالية"
-                    aria-label="القناة التالية"
-                    className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
+                {!isMovieMode && (channel || activeIptv) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={onPrevChannel}
+                      title="السابق"
+                      aria-label="السابق"
+                      className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
 
+                    <button
+                      type="button"
+                      onClick={onNextChannel}
+                      title="التالي"
+                      aria-label="التالي"
+                      className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
+
+                {!isMovieMode && !isIptvMode && channel && (
                   <button
                     type="button"
                     onClick={() => onToggleFavorite(channel.id)}
@@ -634,36 +954,39 @@ export function TvPlayerStage({
                     <Heart className={`w-3.5 h-3.5 ${isFavorite ? 'fill-amber-400 text-amber-400' : ''}`} />
                     <span>{isFavorite ? 'في المفضلة' : 'مفضلة'}</span>
                   </button>
-                </>
-              )}
+                )}
 
-              {!isYoutubePlayback && document.pictureInPictureEnabled && (
+                {!isYoutubePlayback && supportsPip && (
+                  <button
+                    type="button"
+                    onClick={togglePip}
+                    title="صورة داخل صورة"
+                    aria-label="صورة داخل صورة"
+                    className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                  >
+                    <PictureInPicture2 className="w-4 h-4" />
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={togglePip}
-                  title="صورة داخل صورة"
-                  aria-label="صورة داخل صورة"
+                  onClick={toggleFullscreen}
+                  title={isAnyFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة'}
+                  aria-label={isAnyFullscreen ? 'إنهاء ملء الشاشة' : 'ملء الشاشة'}
                   className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
                 >
-                  <PictureInPicture2 className="w-4 h-4" />
+                  {isAnyFullscreen ? (
+                    <Minimize className="w-4 h-4" />
+                  ) : (
+                    <Maximize className="w-4 h-4" />
+                  )}
                 </button>
-              )}
-
-              <button
-                type="button"
-                onClick={toggleFullscreen}
-                title="ملء الشاشة"
-                aria-label="ملء الشاشة"
-                className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
-              >
-                <Maximize className="w-4 h-4" />
-              </button>
-            </div>
+              </div>
             )}
           </div>
 
-          {/* Multi-source switcher when a channel has multiple streams */}
-          {!isMovieMode && channel && channel.streams.length > 1 && (
+          {/* Multi-source switcher when a public channel has multiple streams */}
+          {!isMovieMode && !isIptvMode && channel && channel.streams.length > 1 && (
             <div className="flex items-center gap-2 pt-2 border-t border-white/[0.06] overflow-x-auto">
               <span className="text-xs text-slate-400 whitespace-nowrap shrink-0">
                 مصادر البث المتاحة:

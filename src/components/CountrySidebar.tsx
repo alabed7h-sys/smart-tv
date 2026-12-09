@@ -40,8 +40,8 @@ export function CountrySidebar({
   };
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-[#0E1117] border-l border-white/[0.08]">
-      <div className="p-4 border-b border-white/[0.08] flex items-center justify-between gap-2">
+    <div className="flex flex-col h-full bg-[#0B0E14] border-l border-white/[0.07]">
+      <div className="p-4 border-b border-white/[0.07] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Globe2 className="w-4 h-4 text-amber-400 shrink-0" />
           <h2 className="font-display text-sm font-semibold text-white truncate">
@@ -152,7 +152,7 @@ export function CountrySidebar({
   return (
     <>
       {/* Desktop Sticky Sidebar */}
-      <aside className="hidden lg:block w-[272px] shrink-0 h-[calc(100vh-61px)] sticky top-[61px]">
+      <aside className="hidden lg:block w-[272px] shrink-0 h-[calc(100vh-64px)] sticky top-[64px]">
         {sidebarContent}
       </aside>
 

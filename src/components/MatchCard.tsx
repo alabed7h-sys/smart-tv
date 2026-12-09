@@ -36,14 +36,14 @@ interface MatchCardProps {
   match: FootballMatch;
   showDateLabel?: boolean;
   onPlayChannel?: (channelId: string) => void;
-  isLoadingChannel?: boolean;
+  loadingChannelId?: string | null;
 }
 
 export function MatchCard({
   match,
   showDateLabel = false,
   onPlayChannel,
-  isLoadingChannel = false,
+  loadingChannelId = null,
 }: MatchCardProps) {
   const isLive = match.status === 'live';
   const isFinished = match.status === 'finished';
@@ -51,6 +51,7 @@ export function MatchCard({
 
   const hasScore = match.home.score !== null && match.away.score !== null;
   const matchedChannel = match.matchedChannel ?? null;
+  const freeChannels = match.freeChannels ?? [];
 
   const containerClass = isLive
     ? 'bg-[#0D1A16] border-emerald-500/40'
@@ -148,7 +149,7 @@ export function MatchCard({
         </div>
       </div>
 
-      {/* Bottom Broadcast Info & Matched App Channel Link */}
+      {/* Bottom Broadcast Info & Matched / Free App Channels */}
       <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
         <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
           <span className="truncate">
@@ -162,10 +163,10 @@ export function MatchCard({
         </div>
 
         {matchedChannel && (
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/[0.05]">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.05]">
             <div className="flex items-center gap-2 min-w-0 text-xs">
               <Tv className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span className="text-slate-300 truncate">
+              <span className="text-slate-200 font-medium truncate">
                 {matchedChannel.countryFlag} {matchedChannel.name}
               </span>
             </div>
@@ -173,11 +174,11 @@ export function MatchCard({
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                disabled={isLoadingChannel}
+                disabled={loadingChannelId === matchedChannel.id}
                 onClick={() => onPlayChannel?.(matchedChannel.id)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {isLoadingChannel ? (
+                {loadingChannelId === matchedChannel.id ? (
                   <Loader2 className="w-3 h-3 animate-spin" />
                 ) : (
                   <Play className="w-3 h-3 fill-current" />
@@ -194,6 +195,54 @@ export function MatchCard({
                 <ExternalLink className="w-3 h-3" />
                 <span>رابط مباشر</span>
               </a>
+            </div>
+          </div>
+        )}
+
+        {freeChannels.length > 0 && (
+          <div className="pt-2 border-t border-white/[0.05] space-y-1.5">
+            <p className="text-[11px] text-emerald-300/90 font-medium">
+              قنوات مجانية في التطبيق تبث تغطية البطولة:
+            </p>
+            <div className="flex flex-col gap-1.5">
+              {freeChannels.map((ch) => {
+                const isLoading = loadingChannelId === ch.id;
+                return (
+                  <div
+                    key={ch.id}
+                    className="flex items-center justify-between gap-2 text-xs"
+                  >
+                    <span className="text-slate-300 truncate min-w-0">
+                      {ch.countryFlag} {ch.name}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isLoading}
+                        onClick={() => onPlayChannel?.(ch.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 disabled:opacity-60 text-emerald-200 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isLoading ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Play className="w-3 h-3 fill-current" />
+                        )}
+                        <span>تشغيل</span>
+                      </button>
+
+                      <a
+                        href={ch.appHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 text-[11px] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>رابط القناة</span>
+                      </a>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

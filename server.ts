@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'node:crypto';
 import dnsSync from 'node:dns';
 import dns from 'node:dns/promises';
@@ -9,6 +10,7 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import express from 'express';
 import type { Request, Response } from 'express';
+import { registerXtreamRoutes } from './src/server/xtream.ts';
 import { ARAB_COUNTRY_CODES, getCategoryNameAr, getCountryNameAr } from './src/data/translations.ts';
 import type {
   CatalogMeta,
@@ -83,6 +85,7 @@ interface CatalogStore {
   channels: TvChannel[];
   channelById: Map<string, TvChannel>;
   streamUrlById: Map<string, string>;
+  streamRefererById: Map<string, string>;
   countryMap: Map<string, RawCountry>;
   categoryMap: Map<string, RawCategory>;
   meta: CatalogMeta;
@@ -130,6 +133,47 @@ const MOVIES_CLIPS_CATEGORIES = new Set(['movies', 'series', 'classic', 'comedy'
 const MOVIES_CLIPS_PATTERN = /\b(movie|movies|cinema|film|films|clips|series|vod|box\s?office|mbc\s?2|mbc\s?max|mbc\s?action|rotana\s?cinema|aflam|zee\s?aflam)\b|(أفلام|افلام|سينما|مسلسلات|مقاطع)/i;
 
 const BEIN_CHANNEL_PATTERN = /\bbein\s*sports?\b|^bein(?:\b|\d)/i;
+
+const PREMIER_LEAGUE_FREE_CHANNEL_IDS = new Set([
+  'CBCSport.az',
+  'AzTV.az',
+  'beINSportsUSA.us',
+  'beINSPORTSXTRA.us',
+  'NBCSportsNOW.us',
+  'GolazoNetwork.us',
+  'CBSSportsGolazoNetwork.us',
+  'PremierSports.ph',
+  'PremierSports2.ph',
+  'talkSPORT.uk',
+  'Futbol.tj',
+  'VarzeshTV.ir',
+  'SetantaSports1Eurasia.ie',
+  'SetantaSports.uk',
+  'SkySportsNews.uk',
+]);
+
+const PRIORITY_CATEGORY_ORDER = [
+  'sport',
+  'bein_sports',
+  'premier_league_free',
+];
+
+function getCategoryFallbackNameEn(id: string): string {
+  if (id === 'sport') return 'sport';
+  if (id === 'bein_sports') return 'beIN Sports';
+  if (id === 'premier_league_free') return 'Premier League (Free)';
+  if (id === 'geo_restricted') return 'Geo-Restricted';
+  return id;
+}
+
+function compareCategoriesByPriority(a: TvCategory, b: TvCategory): number {
+  const aIdx = PRIORITY_CATEGORY_ORDER.indexOf(a.id);
+  const bIdx = PRIORITY_CATEGORY_ORDER.indexOf(b.id);
+  if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
+  if (aIdx !== -1) return -1;
+  if (bIdx !== -1) return 1;
+  return b.channelCount - a.channelCount;
+}
 const YOUTUBE_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 const MOVIES_CACHE_TTL = 2 * 60 * 60 * 1000;
@@ -191,11 +235,16 @@ function isStreamGeoBlocked(stream: StreamSource): boolean {
   return false;
 }
 
-function isHealthFresh(url: string): HealthEntry | null {
-  const entry = streamHealthMap.get(url);
+function getStreamHealthKey(url: string, referer?: string | null): string {
+  return referer ? `${url}::ref=${referer}` : url;
+}
+
+function isHealthFresh(url: string, referer?: string | null): HealthEntry | null {
+  const key = getStreamHealthKey(url, referer);
+  const entry = streamHealthMap.get(key);
   if (!entry) return null;
   if (Date.now() - entry.checkedAt > HEALTH_TTL_MS) {
-    streamHealthMap.delete(url);
+    streamHealthMap.delete(key);
     return null;
   }
   return entry;
@@ -235,13 +284,18 @@ function scheduleHealthCacheSave(): void {
   }, 5000);
 }
 
-async function verifyStreamUrl(url: string, forceCheck = false): Promise<boolean> {
+async function verifyStreamUrl(
+  url: string,
+  forceCheck = false,
+  referer?: string | null,
+): Promise<boolean> {
+  const cacheKey = getStreamHealthKey(url, referer);
   if (!forceCheck) {
-    const existing = isHealthFresh(url);
+    const existing = isHealthFresh(url, referer);
     if (existing) return existing.ok;
   }
 
-  const inflight = inflightChecks.get(url);
+  const inflight = inflightChecks.get(cacheKey);
   if (inflight) return inflight;
 
   const task = (async (): Promise<boolean> => {
@@ -253,7 +307,8 @@ async function verifyStreamUrl(url: string, forceCheck = false): Promise<boolean
         return ok;
       }
 
-      const { response, finalUrl } = await fetchWithSafeRedirects(url, STREAM_CHECK_TIMEOUT_MS);
+      const checkTimeoutMs = forceCheck ? 8500 : STREAM_CHECK_TIMEOUT_MS;
+      const { response, finalUrl } = await fetchWithSafeRedirects(url, checkTimeoutMs, referer);
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
         return false;
@@ -359,22 +414,33 @@ async function verifyStreamUrl(url: string, forceCheck = false): Promise<boolean
       ok = false;
       return false;
     } finally {
-      streamHealthMap.set(url, { ok, checkedAt: Date.now() });
+      streamHealthMap.set(cacheKey, { ok, checkedAt: Date.now() });
       scheduleHealthCacheSave();
-      inflightChecks.delete(url);
+      inflightChecks.delete(cacheKey);
     }
   })();
 
-  inflightChecks.set(url, task);
+  inflightChecks.set(cacheKey, task);
   return task;
 }
 
+type VerifyStreamTarget = string | { url: string; referer?: string | null };
+
 async function verifyUrlsConcurrently(
-  urls: string[],
+  urls: VerifyStreamTarget[],
   concurrency = 25,
   forceCheck = false,
 ): Promise<void> {
-  const unique = [...new Set(urls)].filter((u) => forceCheck || !isHealthFresh(u));
+  const dedup = new Map<string, { url: string; referer?: string | null }>();
+  for (const item of urls) {
+    const url = typeof item === 'string' ? item : item.url;
+    const referer = typeof item === 'string' ? null : item.referer ?? null;
+    const key = getStreamHealthKey(url, referer);
+    if (!dedup.has(key) && (forceCheck || !isHealthFresh(url, referer))) {
+      dedup.set(key, { url, referer });
+    }
+  }
+  const unique = [...dedup.values()];
   if (unique.length === 0) return;
 
   let index = 0;
@@ -384,7 +450,7 @@ async function verifyUrlsConcurrently(
       while (index < unique.length) {
         const current = unique[index++];
         if (current) {
-          await verifyStreamUrl(current, forceCheck);
+          await verifyStreamUrl(current.url, forceCheck, current.referer);
         }
       }
     }),
@@ -427,12 +493,7 @@ function rebuildStoreMeta(store: CatalogStore): void {
   const categories: TvCategory[] = [];
   for (const [id, count] of categoryCounts.entries()) {
     const rawCat = store.categoryMap.get(id);
-    const fallbackEn =
-      id === 'bein_sports'
-        ? 'beIN Sports'
-        : id === 'geo_restricted'
-          ? 'Geo-Restricted'
-          : id;
+    const fallbackEn = getCategoryFallbackNameEn(id);
     categories.push({
       id,
       nameEn: rawCat?.name || fallbackEn,
@@ -440,11 +501,7 @@ function rebuildStoreMeta(store: CatalogStore): void {
       channelCount: count,
     });
   }
-  categories.sort((a, b) => {
-    if (a.id === 'bein_sports' && b.id !== 'bein_sports') return -1;
-    if (b.id === 'bein_sports' && a.id !== 'bein_sports') return 1;
-    return b.channelCount - a.channelCount;
-  });
+  categories.sort(compareCategoriesByPriority);
 
   store.channelById = channelById;
   store.meta = {
@@ -464,7 +521,7 @@ function pruneDeadFromStore(store: CatalogStore): number {
 
   for (const ch of store.channels) {
     const liveStreams = ch.streams.filter((s) => {
-      const h = isHealthFresh(s.url);
+      const h = isHealthFresh(s.url, s.referer);
       return !h || h.ok;
     });
 
@@ -506,11 +563,11 @@ function startBackgroundVerification(store: CatalogStore): void {
     await new Promise((r) => setTimeout(r, 1500));
     const batchSize = 30;
     while (cachedCatalog === store) {
-      const urlsToCheck: string[] = [];
+      const urlsToCheck: VerifyStreamTarget[] = [];
       for (const ch of store.channels) {
         for (const s of ch.streams) {
-          if (!isHealthFresh(s.url)) {
-            urlsToCheck.push(s.url);
+          if (!isHealthFresh(s.url, s.referer)) {
+            urlsToCheck.push({ url: s.url, referer: s.referer });
             if (urlsToCheck.length >= batchSize) break;
           }
         }
@@ -529,6 +586,274 @@ function startBackgroundVerification(store: CatalogStore): void {
   });
 }
 
+const KOORARENA_SHARE_URL = 'https://share.google/ySTBwgoW7xxCJH8Qe';
+const KOORARENA_FALLBACK_URL = 'https://koorarena.com/';
+
+interface DiscoveredSportStream {
+  url: string;
+  referer: string;
+  quality: string | null;
+  title: string;
+}
+
+interface DiscoveredSportChannel {
+  slug: string;
+  name: string;
+  altNames: string[];
+  website: string;
+  streams: DiscoveredSportStream[];
+}
+
+async function extractM3u8StreamsFromPlayerTree(
+  pageUrl: string,
+  referer: string,
+  depth = 0,
+  visited = new Set<string>(),
+): Promise<DiscoveredSportStream[]> {
+  if (depth > 4 || visited.has(pageUrl) || !isSafeHttpUrl(pageUrl)) return [];
+  visited.add(pageUrl);
+
+  const found: DiscoveredSportStream[] = [];
+  try {
+    await assertPublicHttpUrl(pageUrl);
+    const res = await fetch(pageUrl, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(5500),
+      headers: {
+        'User-Agent': YOUTUBE_BROWSER_UA,
+        ...(referer ? { Referer: referer } : {}),
+      },
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const pageOrigin = `${new URL(res.url || pageUrl).origin}/`;
+
+    for (const m of html.matchAll(/https?:\/\/[^"'\s<>`]+\.m3u8[^"'\s<>`]*/gi)) {
+      if (isSafeHttpUrl(m[0])) {
+        found.push({
+          url: m[0],
+          referer: pageOrigin,
+          quality: /720p/i.test(m[0]) ? '720p' : /1080p/i.test(m[0]) ? '1080p' : /480p/i.test(m[0]) ? '480p' : null,
+          title: 'بث رياضي مباشر',
+        });
+      }
+    }
+
+    for (const m of html.matchAll(/AlbaPlayerControl\(\s*["']([A-Za-z0-9+/=]{12,})["']/g)) {
+      try {
+        const decoded = Buffer.from(m[1], 'base64').toString('utf8').trim();
+        if (isSafeHttpUrl(decoded)) {
+          found.push({
+            url: decoded,
+            referer: pageOrigin,
+            quality: /720p/i.test(decoded) ? '720p' : /1080p/i.test(decoded) ? '1080p' : /480p/i.test(decoded) ? '480p' : null,
+            title: 'سيرفر البث الرئيسي',
+          });
+        }
+      } catch {
+        // Ignore invalid base64 payload
+      }
+    }
+
+    const servLinks = [
+      ...new Set(
+        [...html.matchAll(/href=["'](https?:\/\/[^"']+\?serv=\d+)["']/gi)].map((m) => m[1]),
+      ),
+    ].slice(0, 4);
+
+    const iframes = [
+      ...new Set(
+        [...html.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)].map((m) => m[1]),
+      ),
+    ]
+      .filter((u) => isSafeHttpUrl(u))
+      .slice(0, 4);
+
+    const nextTargets = [...servLinks, ...iframes].filter((u) => !visited.has(u));
+    for (const target of nextTargets) {
+      const sub = await extractM3u8StreamsFromPlayerTree(target, res.url || pageUrl, depth + 1, visited);
+      found.push(...sub);
+    }
+  } catch {
+    // Ignore transient upstream timeout
+  }
+  return found;
+}
+
+async function discoverKoorarenaSportChannels(): Promise<DiscoveredSportChannel[]> {
+  let rootOrigin = KOORARENA_FALLBACK_URL;
+  let rootHtml = '';
+
+  for (const entryUrl of [KOORARENA_SHARE_URL, KOORARENA_FALLBACK_URL]) {
+    try {
+      const res = await fetch(entryUrl, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(7000),
+        headers: { 'User-Agent': YOUTUBE_BROWSER_UA },
+      });
+      if (res.ok) {
+        const text = await res.text();
+        if (text && /koorarena|kooralive|matches/i.test(text)) {
+          rootOrigin = `${new URL(res.url || entryUrl).origin}/`;
+          rootHtml = text;
+          break;
+        }
+      }
+    } catch {
+      // Fall back cleanly
+    }
+  }
+
+  const channelPages = new Map<string, { slug: string; title: string; link: string }>();
+  const kooraliveOrigins = new Set<string>();
+
+  for (const m of rootHtml.matchAll(/https?:\/\/kooralive[^"'\s<>]+/gi)) {
+    try {
+      const parsed = new URL(m[0]);
+      kooraliveOrigins.add(parsed.origin);
+      const slug = parsed.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+      if (slug && !slug.includes('matches')) {
+        channelPages.set(slug, { slug, title: slug, link: parsed.toString() });
+      }
+    } catch {
+      // Ignore malformed link
+    }
+  }
+
+  // Also query WordPress pages API on each discovered kooralive host to uncover all active channel pages
+  for (const host of kooraliveOrigins) {
+    try {
+      const apiRes = await fetch(`${host}/wp-json/wp/v2/pages?per_page=100`, {
+        signal: AbortSignal.timeout(6000),
+        headers: { 'User-Agent': YOUTUBE_BROWSER_UA, Referer: rootOrigin },
+      });
+      if (!apiRes.ok) continue;
+      const pages = (await apiRes.json()) as Array<{
+        slug?: string;
+        link?: string;
+        title?: { rendered?: string };
+        content?: { rendered?: string };
+      }>;
+      for (const p of pages) {
+        const slug = (p.slug || '').trim().toLowerCase();
+        if (!slug || slug.includes('matches') || !p.link || !isSafeHttpUrl(p.link)) continue;
+        const rawTitle = (p.title?.rendered || slug).replace(/<[^>]+>/g, '').trim();
+        const cleanTitle =
+          rawTitle
+            .replace(/&#8211;|&ndash;/g, '-')
+            .replace(/&amp;|&#038;/g, '&')
+            .trim() || slug;
+        channelPages.set(slug, { slug, title: cleanTitle, link: p.link });
+      }
+    } catch {
+      // Ignore transient WP API failure
+    }
+  }
+
+  if (channelPages.size === 0) return [];
+
+  const pageEntries = [...channelPages.values()].sort((a, b) => {
+    const na = Number(a.slug.match(/\d+/)?.[0] || 999);
+    const nb = Number(b.slug.match(/\d+/)?.[0] || 999);
+    if (na !== nb) return na - nb;
+    return a.slug.localeCompare(b.slug);
+  });
+
+  const results: DiscoveredSportChannel[] = [];
+
+  // Process channel pages in small concurrent batches
+  const concurrency = 4;
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, pageEntries.length) }, async () => {
+      while (cursor < pageEntries.length) {
+        const entry = pageEntries[cursor++];
+        if (!entry) continue;
+
+        const rawStreams = await extractM3u8StreamsFromPlayerTree(entry.link, rootOrigin, 0, new Set());
+        const uniqueStreams: DiscoveredSportStream[] = [];
+        const seenUrl = new Set<string>();
+        for (const s of rawStreams) {
+          if (!seenUrl.has(s.url)) {
+            seenUrl.add(s.url);
+            uniqueStreams.push(s);
+          }
+        }
+        if (uniqueStreams.length === 0) continue;
+
+        // Verify each extracted stream actually serves a live #EXTM3U playlist AND playable media segment
+        const verifiedStreams: DiscoveredSportStream[] = [];
+        for (const candidate of uniqueStreams) {
+          try {
+            await assertPublicHttpUrl(candidate.url);
+            const pr = await fetch(candidate.url, {
+              redirect: 'follow',
+              signal: AbortSignal.timeout(5000),
+              headers: {
+                'User-Agent': YOUTUBE_BROWSER_UA,
+                Referer: candidate.referer,
+                Origin: new URL(candidate.referer).origin,
+              },
+            });
+            if (!pr.ok) continue;
+            const playlistText = await pr.text();
+            if (!playlistText.trimStart().includes('#EXTM3U')) continue;
+
+            const mediaLine = playlistText
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => l && !l.startsWith('#'));
+            if (!mediaLine) continue;
+
+            const segUrl = new URL(mediaLine, pr.url || candidate.url).toString();
+            await assertPublicHttpUrl(segUrl);
+            const sr = await fetch(segUrl, {
+              redirect: 'follow',
+              signal: AbortSignal.timeout(5000),
+              headers: {
+                'User-Agent': YOUTUBE_BROWSER_UA,
+                Referer: candidate.referer,
+                Origin: new URL(candidate.referer).origin,
+              },
+            });
+            await sr.body?.cancel().catch(() => {});
+            if (sr.ok) {
+              verifiedStreams.push(candidate);
+            }
+          } catch {
+            // Skip broken/timed-out mirror
+          }
+        }
+
+        if (verifiedStreams.length === 0) continue;
+
+        const beinNum = entry.slug.match(/^bein[-_]?(\d+)$/i)?.[1];
+        const displayName = beinNum ? `beIN Sports ${beinNum}` : entry.title;
+        const altNames = beinNum
+          ? [entry.slug, `beIN ${beinNum}`, `beIN Sports HD ${beinNum}`, `بي ان سبورت ${beinNum}`, 'koorarena']
+          : [entry.slug, entry.title, 'koorarena'];
+
+        results.push({
+          slug: entry.slug,
+          name: displayName,
+          altNames,
+          website: entry.link,
+          streams: verifiedStreams,
+        });
+      }
+    }),
+  );
+
+  results.sort((a, b) => {
+    const na = Number(a.slug.match(/\d+/)?.[0] || 999);
+    const nb = Number(b.slug.match(/\d+/)?.[0] || 999);
+    if (na !== nb) return na - nb;
+    return a.slug.localeCompare(b.slug);
+  });
+
+  return results;
+}
+
 async function loadCatalog(force = false): Promise<CatalogStore> {
   if (!force && cachedCatalog && Date.now() - cachedCatalog.loadedAt < CACHE_TTL_MS) {
     return cachedCatalog;
@@ -539,13 +864,15 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
 
   inflightLoad = (async () => {
     await ensureHealthCacheLoaded();
-    const [rawCountries, rawCategories, rawChannels, rawStreams, rawLogos] = await Promise.all([
-      fetch(`${IPTV_API_BASE}/countries.json`).then((r) => r.json()) as Promise<RawCountry[]>,
-      fetch(`${IPTV_API_BASE}/categories.json`).then((r) => r.json()) as Promise<RawCategory[]>,
-      fetch(`${IPTV_API_BASE}/channels.json`).then((r) => r.json()) as Promise<RawChannel[]>,
-      fetch(`${IPTV_API_BASE}/streams.json`).then((r) => r.json()) as Promise<RawStream[]>,
-      fetch(`${IPTV_API_BASE}/logos.json`).then((r) => r.json()) as Promise<RawLogo[]>,
-    ]);
+    const [rawCountries, rawCategories, rawChannels, rawStreams, rawLogos, sportSiteChannels] =
+      await Promise.all([
+        fetch(`${IPTV_API_BASE}/countries.json`).then((r) => r.json()) as Promise<RawCountry[]>,
+        fetch(`${IPTV_API_BASE}/categories.json`).then((r) => r.json()) as Promise<RawCategory[]>,
+        fetch(`${IPTV_API_BASE}/channels.json`).then((r) => r.json()) as Promise<RawChannel[]>,
+        fetch(`${IPTV_API_BASE}/streams.json`).then((r) => r.json()) as Promise<RawStream[]>,
+        fetch(`${IPTV_API_BASE}/logos.json`).then((r) => r.json()) as Promise<RawLogo[]>,
+        discoverKoorarenaSportChannels().catch(() => [] as DiscoveredSportChannel[]),
+      ]);
 
     const countryMap = new Map<string, RawCountry>();
     for (const c of rawCountries) {
@@ -572,6 +899,7 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
     // Group valid streams by channel id
     const streamsByChannel = new Map<string, StreamSource[]>();
     const streamUrlById = new Map<string, string>();
+    const streamRefererById = new Map<string, string>();
     let totalStreams = 0;
 
     for (let i = 0; i < rawStreams.length; i++) {
@@ -623,6 +951,9 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
 
       if (isBeinChannel && !cats.includes('bein_sports')) {
         cats.push('bein_sports');
+      }
+      if (PREMIER_LEAGUE_FREE_CHANNEL_IDS.has(ch.id) && !cats.includes('premier_league_free')) {
+        cats.push('premier_league_free');
       }
 
       // Add extra verified open-source FAST mirror for beIN SPORTS XTRA
@@ -908,6 +1239,60 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
       channelById.set(ytChannel.id, ytChannel);
     }
 
+    // Register verified live broadcast streams extracted from koorarena / kooralive under dedicated 'sport' category
+    for (const sc of sportSiteChannels) {
+      const chId = `koorarena_${sc.slug}.sport`;
+      if (channelById.has(chId) || sc.streams.length === 0) continue;
+
+      const sportStreams: StreamSource[] = [];
+      for (const s of sc.streams) {
+        const streamId = crypto
+          .createHash('sha1')
+          .update(`${chId}:${s.url}`)
+          .digest('hex')
+          .slice(0, 14);
+        streamUrlById.set(streamId, s.url);
+        if (s.referer) {
+          streamRefererById.set(streamId, s.referer);
+        }
+        streamHealthMap.set(getStreamHealthKey(s.url, s.referer), {
+          ok: true,
+          checkedAt: Date.now(),
+        });
+        sportStreams.push({
+          id: streamId,
+          url: s.url,
+          quality: s.quality,
+          title: s.title,
+          isHttps: s.url.startsWith('https://'),
+          labels: [],
+          referer: s.referer,
+        });
+        totalStreams++;
+      }
+
+      categoryCounts.set('sport', (categoryCounts.get('sport') || 0) + 1);
+      countryCounts.set('INT', (countryCounts.get('INT') || 0) + 1);
+
+      const sportChannel: TvChannel = {
+        id: chId,
+        name: sc.name,
+        altNames: sc.altNames,
+        country: 'INT',
+        countryNameAr: getCountryNameAr('INT', 'International'),
+        countryFlag: '⚽',
+        categories: ['sport'],
+        logo: null,
+        website: sc.website,
+        streams: sportStreams,
+        contentRating: 'general',
+        isGeoRestricted: false,
+        hasOpenStream: true,
+      };
+      channels.push(sportChannel);
+      channelById.set(sportChannel.id, sportChannel);
+    }
+
     // Sort channels: Arab countries & news/general first, or alphabetical with HTTPS & logos prioritized
     channels.sort((a, b) => {
       const aHasLogo = a.logo ? 1 : 0;
@@ -936,12 +1321,7 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
     const categories: TvCategory[] = [];
     for (const [id, count] of categoryCounts.entries()) {
       const rawCat = categoryMap.get(id);
-      const fallbackEn =
-        id === 'bein_sports'
-          ? 'beIN Sports'
-          : id === 'geo_restricted'
-            ? 'Geo-Restricted'
-            : id;
+      const fallbackEn = getCategoryFallbackNameEn(id);
       categories.push({
         id,
         nameEn: rawCat?.name || fallbackEn,
@@ -949,16 +1329,13 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
         channelCount: count,
       });
     }
-    categories.sort((a, b) => {
-      if (a.id === 'bein_sports' && b.id !== 'bein_sports') return -1;
-      if (b.id === 'bein_sports' && a.id !== 'bein_sports') return 1;
-      return b.channelCount - a.channelCount;
-    });
+    categories.sort(compareCategoriesByPriority);
 
     const store: CatalogStore = {
       channels,
       channelById,
       streamUrlById,
+      streamRefererById,
       countryMap,
       categoryMap,
       meta: {
@@ -972,12 +1349,13 @@ async function loadCatalog(force = false): Promise<CatalogStore> {
       loadedAt: Date.now(),
     };
 
-    // Force-verify all bein_sports candidate streams cleanly so every live link stays in the standalone category
-    const beinUrls = channels
-      .filter((ch) => ch.categories.includes('bein_sports'))
-      .flatMap((ch) => ch.streams.map((s) => s.url));
-    if (beinUrls.length > 0) {
-      await verifyUrlsConcurrently(beinUrls, 6, true);
+    // Force-verify priority broadcast category streams so every listed channel has a confirmed working stream
+    const priorityCategorySet = new Set(PRIORITY_CATEGORY_ORDER);
+    const priorityTargets: VerifyStreamTarget[] = channels
+      .filter((ch) => ch.categories.some((cat) => priorityCategorySet.has(cat)))
+      .flatMap((ch) => ch.streams.map((s) => ({ url: s.url, referer: s.referer })));
+    if (priorityTargets.length > 0) {
+      await verifyUrlsConcurrently(priorityTargets, 5, true);
     }
 
     // Immediately strip any streams already known dead from disk cache or initial verification
@@ -1056,13 +1434,17 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
-function signProxyUrl(targetUrl: string): string {
-  const encoded = Buffer.from(targetUrl, 'utf8').toString('base64url');
+function signProxyUrl(targetUrl: string, referer?: string | null): string {
+  const payload = referer ? JSON.stringify({ u: targetUrl, r: referer }) : targetUrl;
+  const encoded = Buffer.from(payload, 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', HMAC_SECRET).update(encoded).digest('base64url');
   return `/api/stream-proxy?u=${encoded}&sig=${sig}`;
 }
 
-function verifySignedProxyUrl(encoded: string, sig: string): string | null {
+function verifySignedProxyUrl(
+  encoded: string,
+  sig: string,
+): { url: string; referer: string | null } | null {
   if (!encoded || !sig || encoded.length > 4096 || sig.length > 128) return null;
   const expected = crypto.createHmac('sha256', HMAC_SECRET).update(encoded).digest('base64url');
   const sigBuf = Buffer.from(sig);
@@ -1071,7 +1453,14 @@ function verifySignedProxyUrl(encoded: string, sig: string): string | null {
     return null;
   }
   try {
-    return Buffer.from(encoded, 'base64url').toString('utf8');
+    const decoded = Buffer.from(encoded, 'base64url').toString('utf8');
+    if (decoded.startsWith('{')) {
+      const parsed = JSON.parse(decoded) as { u?: unknown; r?: unknown };
+      if (typeof parsed.u !== 'string' || !isSafeHttpUrl(parsed.u)) return null;
+      const ref = typeof parsed.r === 'string' && isSafeHttpUrl(parsed.r) ? parsed.r : null;
+      return { url: parsed.u, referer: ref };
+    }
+    return isSafeHttpUrl(decoded) ? { url: decoded, referer: null } : null;
   } catch {
     return null;
   }
@@ -1080,8 +1469,20 @@ function verifySignedProxyUrl(encoded: string, sig: string): string | null {
 async function fetchWithSafeRedirects(
   initialUrl: string,
   connectTimeoutMs = STREAM_PROXY_TIMEOUT_MS,
+  referer?: string | null,
 ): Promise<{ response: globalThis.Response; finalUrl: string }> {
   let currentUrl = initialUrl;
+  const safeReferer = referer && isSafeHttpUrl(referer) ? referer : null;
+  const refHeaders: Record<string, string> = safeReferer
+    ? {
+        Referer: safeReferer,
+        Origin: new URL(safeReferer).origin,
+        'User-Agent': YOUTUBE_BROWSER_UA,
+      }
+    : {
+        'User-Agent': 'Mozilla/5.0 (compatible; WorldTVDirectory/1.0)',
+      };
+
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const safeUrl = await assertPublicHttpUrl(currentUrl);
     const controller = new AbortController();
@@ -1093,7 +1494,7 @@ async function fetchWithSafeRedirects(
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; WorldTVDirectory/1.0)',
+          ...refHeaders,
           Accept: '*/*',
         },
       });
@@ -1115,7 +1516,7 @@ async function fetchWithSafeRedirects(
   throw new Error('Too many redirects');
 }
 
-function rewriteM3u8Playlist(playlistText: string, baseUrl: string): string {
+function rewriteM3u8Playlist(playlistText: string, baseUrl: string, referer?: string | null): string {
   const lines = playlistText.split(/\r?\n/);
   const out: string[] = [];
 
@@ -1132,7 +1533,7 @@ function rewriteM3u8Playlist(playlistText: string, baseUrl: string): string {
         try {
           const abs = new URL(rawUri, baseUrl).toString();
           if (!isSafeHttpUrl(abs)) return `URI="${rawUri}"`;
-          return `URI="${signProxyUrl(abs)}"`;
+          return `URI="${signProxyUrl(abs, referer)}"`;
         } catch {
           return `URI="${rawUri}"`;
         }
@@ -1144,7 +1545,7 @@ function rewriteM3u8Playlist(playlistText: string, baseUrl: string): string {
     try {
       const abs = new URL(trimmed, baseUrl).toString();
       if (isSafeHttpUrl(abs)) {
-        out.push(signProxyUrl(abs));
+        out.push(signProxyUrl(abs, referer));
       } else {
         out.push(line);
       }
@@ -1246,11 +1647,11 @@ async function startServer() {
       for (let pass = 0; pass < 2; pass++) {
         const windowStart = Math.max(0, (page - 1) * limit);
         const candidates = filtered.slice(windowStart, windowStart + limit + 20);
-        const uncheckedUrls: string[] = [];
+        const uncheckedUrls: VerifyStreamTarget[] = [];
         for (const ch of candidates) {
           for (const s of ch.streams) {
-            if (!isHealthFresh(s.url)) {
-              uncheckedUrls.push(s.url);
+            if (!isHealthFresh(s.url, s.referer)) {
+              uncheckedUrls.push({ url: s.url, referer: s.referer });
             }
           }
         }
@@ -1263,7 +1664,7 @@ async function startServer() {
         // Stop early if the current page already has full verified items
         const pageSlice = filtered.slice(windowStart, windowStart + limit);
         const allPageSliceVerified = pageSlice.every((ch) =>
-          ch.streams.some((s) => isHealthFresh(s.url)?.ok),
+          ch.streams.some((s) => isHealthFresh(s.url, s.referer)?.ok),
         );
         if (pageSlice.length >= limit && allPageSliceVerified) break;
       }
@@ -1314,7 +1715,7 @@ async function startServer() {
 
       let pool = getPool();
       const verifiedWorking = pool.filter((ch) =>
-        ch.streams.some((s) => isHealthFresh(s.url)?.ok),
+        ch.streams.some((s) => isHealthFresh(s.url, s.referer)?.ok),
       );
 
       let pick: TvChannel | null = null;
@@ -1326,13 +1727,13 @@ async function startServer() {
         for (let i = 0; i < Math.min(12, pool.length); i++) {
           sampled.push(pool[Math.floor(Math.random() * pool.length)]);
         }
-        const urls = sampled.flatMap((ch) => ch.streams.map((s) => s.url));
+        const urls = sampled.flatMap((ch) => ch.streams.map((s) => ({ url: s.url, referer: s.referer })));
         await verifyUrlsConcurrently(urls, 24);
         pruneDeadFromStore(store);
 
         pool = getPool();
         const freshWorking = pool.filter((ch) =>
-          ch.streams.some((s) => isHealthFresh(s.url)?.ok),
+          ch.streams.some((s) => isHealthFresh(s.url, s.referer)?.ok),
         );
         pick =
           freshWorking.length > 0
@@ -1392,15 +1793,16 @@ async function startServer() {
       if (streamId) {
         const failedStream = channel.streams.find((s) => s.id === streamId);
         const url = failedStream?.url || store.streamUrlById.get(streamId);
+        const ref = failedStream?.referer || store.streamRefererById.get(streamId) || null;
         if (url && playbackFailed) {
-          streamHealthMap.set(url, { ok: false, checkedAt: Date.now() });
+          streamHealthMap.set(getStreamHealthKey(url, ref), { ok: false, checkedAt: Date.now() });
         }
       }
 
       // Verify any remaining streams on this channel before returning status
       const remainingUrls = channel.streams
         .filter((s) => s.id !== streamId)
-        .map((s) => s.url);
+        .map((s) => ({ url: s.url, referer: s.referer }));
       if (remainingUrls.length > 0) {
         await verifyUrlsConcurrently(remainingUrls, 8);
       }
@@ -2503,6 +2905,19 @@ async function startServer() {
     return bestChannel;
   }
 
+  function toMatchedBroadcastChannel(ch: TvChannel): MatchedBroadcastChannel {
+    const streamUrl = ch.streams[0]?.url || null;
+    return {
+      id: ch.id,
+      name: ch.name,
+      logo: ch.logo,
+      countryFlag: ch.countryFlag,
+      streamUrl,
+      isYoutube: Boolean(streamUrl && streamUrl.startsWith('https://www.youtube.com/embed/')),
+      appHref: `/?channel=${encodeURIComponent(ch.id)}`,
+    };
+  }
+
   function resolveMatchedBroadcastChannel(
     rawChannelText: string | null,
     store: CatalogStore | null,
@@ -2516,19 +2931,40 @@ async function startServer() {
     for (const seg of segments) {
       const matched = matchSingleBroadcastCandidate(seg, store);
       if (matched) {
-        const streamUrl = matched.streams[0]?.url || null;
-        return {
-          id: matched.id,
-          name: matched.name,
-          logo: matched.logo,
-          countryFlag: matched.countryFlag,
-          streamUrl,
-          isYoutube: Boolean(streamUrl && streamUrl.startsWith('https://www.youtube.com/embed/')),
-          appHref: `/?channel=${encodeURIComponent(matched.id)}`,
-        };
+        return toMatchedBroadcastChannel(matched);
       }
     }
     return null;
+  }
+
+  function resolveFreeTournamentChannels(
+    match: FootballMatch,
+    matchedChannelId: string | null,
+    store: CatalogStore | null,
+  ): MatchedBroadcastChannel[] {
+    if (!store || match.leagueId !== 'eng') return [];
+    const targetCategory = 'premier_league_free';
+
+    const candidates = store.channels.filter(
+      (ch) => ch.categories.includes(targetCategory) && ch.id !== matchedChannelId,
+    );
+    if (candidates.length === 0) return [];
+
+    const priorityScore = (ch: TvChannel): number => {
+      let score = 0;
+      if (ch.streams.some((s) => isHealthFresh(s.url, s.referer)?.ok)) score += 50;
+      if (ch.streams[0]?.isHttps) score += 20;
+      if (ch.id === 'CBCSport.az') score += 45;
+      if (ch.id === 'beINSportsUSA.us') score += 40;
+      if (ch.id === 'NBCSportsNOW.us') score += 35;
+      if (ch.id === 'GolazoNetwork.us' || ch.id === 'CBSSportsGolazoNetwork.us') score += 30;
+      if (ch.id === 'beINSPORTSXTRA.us') score += 25;
+      if (ch.id === 'AzTV.az') score += 20;
+      return score;
+    };
+
+    const sorted = [...candidates].sort((a, b) => priorityScore(b) - priorityScore(a));
+    return sorted.slice(0, 3).map(toMatchedBroadcastChannel);
   }
 
   app.get('/api/matches', async (req: Request, res: Response) => {
@@ -2624,13 +3060,18 @@ async function startServer() {
         cachedCatalog ||
         (await Promise.race([
           loadCatalog().catch(() => null),
-          new Promise<null>((r) => setTimeout(() => r(null), 2500)),
+          new Promise<null>((r) => setTimeout(() => r(null), 3500)),
         ]));
 
-      const enrichedItems = filtered.map((m) => ({
-        ...m,
-        matchedChannel: resolveMatchedBroadcastChannel(m.channel, store),
-      }));
+      const enrichedItems = filtered.map((m) => {
+        const matchedChannel = resolveMatchedBroadcastChannel(m.channel, store);
+        const freeChannels = resolveFreeTournamentChannels(m, matchedChannel?.id || null, store);
+        return {
+          ...m,
+          matchedChannel,
+          freeChannels,
+        };
+      });
 
       const payload: MatchesResponse = {
         dateMecca,
@@ -2655,12 +3096,18 @@ async function startServer() {
       const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
 
       let targetUrl: string | null = null;
+      let targetReferer: string | null = null;
 
       if (streamId) {
         const store = await loadCatalog();
         targetUrl = store.streamUrlById.get(streamId) || null;
+        targetReferer = store.streamRefererById.get(streamId) || null;
       } else if (encodedUrl && sig) {
-        targetUrl = verifySignedProxyUrl(encodedUrl, sig);
+        const verified = verifySignedProxyUrl(encodedUrl, sig);
+        if (verified) {
+          targetUrl = verified.url;
+          targetReferer = verified.referer;
+        }
       }
 
       if (!targetUrl) {
@@ -2668,7 +3115,11 @@ async function startServer() {
         return;
       }
 
-      const { response: upstream, finalUrl } = await fetchWithSafeRedirects(targetUrl);
+      const { response: upstream, finalUrl } = await fetchWithSafeRedirects(
+        targetUrl,
+        STREAM_PROXY_TIMEOUT_MS,
+        targetReferer,
+      );
       if (!upstream.ok) {
         res.status(upstream.status).json({ error: 'مصدر البث غير متاح حالياً.' });
         return;
@@ -2687,7 +3138,7 @@ async function startServer() {
       if (isPlaylist) {
         const text = await upstream.text();
         if (text.trimStart().startsWith('#EXTM3U')) {
-          const rewritten = rewriteM3u8Playlist(text, finalUrl);
+          const rewritten = rewriteM3u8Playlist(text, finalUrl, targetReferer);
           res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
           res.send(rewritten);
           return;
@@ -2724,6 +3175,14 @@ async function startServer() {
       }
       res.status(502).json({ error: 'تعذر الاتصال بمصدر البث المباشر.' });
     }
+  });
+
+  registerXtreamRoutes(app, {
+    hmacSecret: HMAC_SECRET,
+    assertPublicHttpUrl,
+    isSafeHttpUrl,
+    signProxyUrl,
+    rewriteM3u8Playlist,
   });
 
   const httpServer = http.createServer(app);

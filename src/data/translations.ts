@@ -36,7 +36,9 @@ export const CATEGORY_TRANSLATIONS: Record<string, string> = {
   public: 'خدمة عامة',
   interactive: 'تفاعلية',
   radio: 'راديو مرئي',
+  sport: 'sport',
   bein_sports: 'قنوات beIN Sports',
+  premier_league_free: 'الدوري الإنجليزي (مجاني)',
   geo_restricted: 'مشفرة إقليمياً',
   undefined: 'متنوعة',
 };

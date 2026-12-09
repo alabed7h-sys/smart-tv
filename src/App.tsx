@@ -5,17 +5,22 @@ import {
   Clock,
   Film,
   Globe2,
+  Heart,
   LayoutGrid,
   List,
+  MonitorPlay,
   RefreshCw,
   RotateCcw,
   Search,
+  Settings2,
   Shuffle,
   Trophy,
   Tv,
 } from 'lucide-react';
 import { ChannelCard } from './components/ChannelCard';
 import { CountrySidebar } from './components/CountrySidebar';
+import { IptvSidebar } from './components/IptvSidebar';
+import { IptvWorkspace } from './components/IptvWorkspace';
 import { LeagueSidebar } from './components/LeagueSidebar';
 import { MatchCard } from './components/MatchCard';
 import { MovieCard } from './components/MovieCard';
@@ -23,24 +28,49 @@ import { MOVIE_GENRES, MovieGenreSidebar } from './components/MovieGenreSidebar'
 import { TvPlayerStage } from './components/TvPlayerStage';
 import type { ActiveMoviePlayback } from './components/TvPlayerStage';
 import type {
+  ActiveIptvPlayback,
   CatalogMeta,
   ChannelsResponse,
   FreeMovie,
+  IptvAccountStatus,
+  IptvCategoriesResponse,
+  IptvCategory,
+  IptvEpisode,
+  IptvItem,
+  IptvItemsResponse,
+  IptvMediaType,
+  IptvSeriesDetails,
   MatchesResponse,
   MoviesResponse,
   MovieStreamInfo,
   TvChannel,
 } from './types/tv';
 
-type NavTab = 'all' | 'arab' | 'movies' | 'matches' | 'favorites';
+type NavTab = 'all' | 'iptv' | 'movies' | 'matches' | 'favorites';
 type RatingFilter = 'all' | 'movies_clips' | 'geo_restricted';
 type MatchDatePreset = 'yesterday' | 'today' | 'tomorrow' | 'after_tomorrow' | 'week';
 type MatchStatusFilter = 'all' | 'live' | 'upcoming' | 'finished';
 
 const FAVORITES_KEY = 'worldtv_favorites_v1';
 const RECENT_KEY = 'worldtv_recent_v1';
+const IPTV_TOKEN_KEY = 'worldtv_iptv_st_v1';
 const PAGE_SIZE = 48;
 const MOVIES_PAGE_SIZE = 60;
+
+const INITIAL_IPTV_STATUS: IptvAccountStatus = {
+  connected: false,
+  source: 'none',
+  serverUrl: null,
+  username: null,
+  status: null,
+  expiresAtIso: null,
+  expiresLabel: null,
+  maxConnections: null,
+  activeConnections: null,
+  liveCount: 0,
+  vodCount: 0,
+  seriesCount: 0,
+};
 
 function getMeccaTodayIso(): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -78,6 +108,14 @@ function readStoredIds(key: string): string[] {
   }
 }
 
+function readSessionToken(): string | null {
+  try {
+    return sessionStorage.getItem(IPTV_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [meta, setMeta] = useState<CatalogMeta | null>(null);
   const [metaLoading, setMetaLoading] = useState(true);
@@ -105,7 +143,7 @@ export default function App() {
   const [channelsLoading, setChannelsLoading] = useState(true);
   const [channelsError, setChannelsError] = useState<string | null>(null);
 
-  // Free Movies State
+  // YouTube Movies State
   const [selectedMovieGenre, setSelectedMovieGenre] = useState<string>('all');
   const [moviesData, setMoviesData] = useState<MoviesResponse>({
     items: [],
@@ -128,8 +166,33 @@ export default function App() {
   const [meccaClock, setMeccaClock] = useState<string>(() => getMeccaClockTime());
   const [loadingChannelId, setLoadingChannelId] = useState<string | null>(null);
 
+  // Xtream IPTV State
+  const [iptvSessionToken, setIptvSessionToken] = useState<string | null>(() => readSessionToken());
+  const [iptvStatus, setIptvStatus] = useState<IptvAccountStatus>(INITIAL_IPTV_STATUS);
+  const [iptvStatusLoading, setIptvStatusLoading] = useState(true);
+  const [iptvMediaType, setIptvMediaType] = useState<IptvMediaType>('live');
+  const [iptvCategories, setIptvCategories] = useState<IptvCategory[]>([]);
+  const [iptvTotalItems, setIptvTotalItems] = useState(0);
+  const [iptvCategoriesLoading, setIptvCategoriesLoading] = useState(false);
+  const [iptvSelectedCategory, setIptvSelectedCategory] = useState<string>('all');
+  const [iptvItemsData, setIptvItemsData] = useState<IptvItemsResponse>({
+    mediaType: 'live',
+    items: [],
+    total: 0,
+    page: 1,
+    totalPages: 1,
+  });
+  const [iptvItemsLoading, setIptvItemsLoading] = useState(false);
+  const [iptvItemsError, setIptvItemsError] = useState<string | null>(null);
+  const [iptvSelectedSeries, setIptvSelectedSeries] = useState<IptvSeriesDetails | null>(null);
+  const [iptvLoadingSeries, setIptvLoadingSeries] = useState(false);
+  const [isIptvAccountModalOpen, setIsIptvAccountModalOpen] = useState(false);
+
+  // Active Media Stage
   const [activeChannel, setActiveChannel] = useState<TvChannel | null>(null);
   const [activeMovie, setActiveMovie] = useState<ActiveMoviePlayback | null>(null);
+  const [activeIptv, setActiveIptv] = useState<ActiveIptvPlayback | null>(null);
+
   const [favoriteIds, setFavoriteIds] = useState<string[]>(() =>
     readStoredIds(FAVORITES_KEY).filter((id) => !id.startsWith('iptv_')),
   );
@@ -139,6 +202,10 @@ export default function App() {
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   const playerTopRef = useRef<HTMLDivElement | null>(null);
+
+  const iptvHeaders = useMemo((): Record<string, string> => {
+    return iptvSessionToken ? { 'x-iptv-session': iptvSessionToken } : {};
+  }, [iptvSessionToken]);
 
   // Debounce search query
   useEffect(() => {
@@ -191,7 +258,156 @@ export default function App() {
     fetchMeta();
   }, [fetchMeta]);
 
-  // Fetch Free Movies when in movies tab
+  // Check IPTV connection status on boot
+  const fetchIptvStatus = useCallback(async () => {
+    setIptvStatusLoading(true);
+    try {
+      const res = await fetch('/api/iptv/status', { headers: iptvHeaders });
+      if (res.ok) {
+        const data = (await res.json()) as IptvAccountStatus;
+        setIptvStatus(data);
+      }
+    } catch {
+      // Keep default disconnected status
+    } finally {
+      setIptvStatusLoading(false);
+    }
+  }, [iptvHeaders]);
+
+  useEffect(() => {
+    fetchIptvStatus();
+  }, [fetchIptvStatus]);
+
+  // Load IPTV categories whenever IPTV tab is active & connected & mediaType changes
+  const fetchIptvCategories = useCallback(
+    async (force = false) => {
+      if (!iptvStatus.connected) {
+        setIptvCategories([]);
+        setIptvTotalItems(0);
+        return;
+      }
+      setIptvCategoriesLoading(true);
+      try {
+        const params = new URLSearchParams({ type: iptvMediaType });
+        if (force) params.set('force', 'true');
+        const res = await fetch(`/api/iptv/categories?${params.toString()}`, {
+          headers: iptvHeaders,
+        });
+        if (!res.ok) {
+          if (res.status === 401) setIptvStatus(INITIAL_IPTV_STATUS);
+          return;
+        }
+        const data = (await res.json()) as IptvCategoriesResponse;
+        setIptvCategories(data.categories);
+        setIptvTotalItems(data.totalItems);
+      } catch {
+        // Ignore transient network failure
+      } finally {
+        setIptvCategoriesLoading(false);
+      }
+    },
+    [iptvStatus.connected, iptvMediaType, iptvHeaders],
+  );
+
+  useEffect(() => {
+    if (activeTab === 'iptv' && iptvStatus.connected) {
+      fetchIptvCategories();
+    }
+  }, [activeTab, iptvStatus.connected, fetchIptvCategories]);
+
+  // Load paginated IPTV items
+  const fetchIptvItems = useCallback(async () => {
+    if (activeTab !== 'iptv' || !iptvStatus.connected) return;
+    setIptvItemsLoading(true);
+    setIptvItemsError(null);
+    try {
+      const params = new URLSearchParams({
+        type: iptvMediaType,
+        category: iptvSelectedCategory,
+        page: String(page),
+        limit: String(PAGE_SIZE),
+      });
+      if (debouncedQuery) params.set('q', debouncedQuery);
+      const res = await fetch(`/api/iptv/items?${params.toString()}`, {
+        headers: iptvHeaders,
+      });
+      const data = (await res.json()) as IptvItemsResponse & { error?: string };
+      if (!res.ok) {
+        if (res.status === 401) setIptvStatus(INITIAL_IPTV_STATUS);
+        throw new Error(data.error || 'تعذر تحميل قائمة IPTV');
+      }
+      setIptvItemsData(data);
+    } catch (err) {
+      setIptvItemsError(err instanceof Error ? err.message : 'تعذر تحميل محتوى IPTV');
+    } finally {
+      setIptvItemsLoading(false);
+    }
+  }, [activeTab, iptvStatus.connected, iptvMediaType, iptvSelectedCategory, page, debouncedQuery, iptvHeaders]);
+
+  useEffect(() => {
+    fetchIptvItems();
+  }, [fetchIptvItems]);
+
+  const handleConnectIptv = useCallback(
+    async (serverUrl: string, username: string, password: string): Promise<string | null> => {
+      try {
+        const res = await fetch('/api/iptv/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serverUrl, username, password }),
+        });
+        const data = (await res.json()) as {
+          status?: IptvAccountStatus;
+          sessionToken?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.status) {
+          return data.error || 'تعذر الاتصال بحساب IPTV.';
+        }
+        if (data.sessionToken) {
+          setIptvSessionToken(data.sessionToken);
+          try {
+            sessionStorage.setItem(IPTV_TOKEN_KEY, data.sessionToken);
+          } catch {
+            // Ignore
+          }
+        }
+        setIptvStatus(data.status);
+        setIptvSelectedCategory('all');
+        setIptvSelectedSeries(null);
+        setPage(1);
+        setNoticeMessage('تم الاتصال بحساب IPTV وتحميل تصنيفات المصدر بنجاح.');
+        return null;
+      } catch {
+        return 'تعذر الاتصال بالخادم أثناء التحقق من الحساب.';
+      }
+    },
+    [],
+  );
+
+  const handleDisconnectIptv = useCallback(async () => {
+    try {
+      await fetch('/api/iptv/disconnect', {
+        method: 'POST',
+        headers: iptvHeaders,
+      });
+    } catch {
+      // Ignore
+    }
+    setIptvSessionToken(null);
+    try {
+      sessionStorage.removeItem(IPTV_TOKEN_KEY);
+    } catch {
+      // Ignore
+    }
+    setIptvStatus(INITIAL_IPTV_STATUS);
+    setIptvCategories([]);
+    setIptvItemsData({ mediaType: 'live', items: [], total: 0, page: 1, totalPages: 1 });
+    setIptvSelectedSeries(null);
+    if (activeIptv) setActiveIptv(null);
+  }, [iptvHeaders, activeIptv]);
+
+  // Fetch YouTube Movies when in movies tab
   const fetchMovies = useCallback(async () => {
     if (activeTab !== 'movies') return;
     setMoviesLoading(true);
@@ -206,7 +422,7 @@ export default function App() {
       const res = await fetch(`/api/movies?${params.toString()}`);
       const data = (await res.json()) as MoviesResponse & { error?: string };
       if (!res.ok) {
-        throw new Error(data.error || 'تعذر تحميل الأفلام المجانية');
+        throw new Error(data.error || 'تعذر تحميل أفلام يوتيوب');
       }
       setMoviesData(data);
     } catch (err) {
@@ -295,9 +511,9 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [activeTab, fetchMatches]);
 
-  // Fetch public catalog channels when in TV / Arab / Favorites tabs
+  // Fetch public catalog channels when in Channels / Favorites tabs
   const fetchPublicChannels = useCallback(async () => {
-    if (activeTab === 'movies' || activeTab === 'matches') {
+    if (activeTab === 'movies' || activeTab === 'matches' || activeTab === 'iptv') {
       setChannelsLoading(false);
       setChannelsError(null);
       return;
@@ -358,6 +574,7 @@ export default function App() {
     page,
     favoriteIds,
     recentIds,
+    fetchMeta,
   ]);
 
   useEffect(() => {
@@ -366,6 +583,7 @@ export default function App() {
 
   const handleSelectChannel = useCallback((channel: TvChannel) => {
     setActiveMovie(null);
+    setActiveIptv(null);
     setActiveChannel(channel);
     setRecentIds((prev) => [channel.id, ...prev.filter((id) => id !== channel.id)].slice(0, 40));
     if (window.innerWidth < 1024) {
@@ -383,6 +601,7 @@ export default function App() {
         throw new Error(data.error || 'تعذر تشغيل هذا الفيلم');
       }
       setActiveChannel(null);
+      setActiveIptv(null);
       setActiveMovie({ movie, stream: data });
       playerTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (err) {
@@ -390,6 +609,62 @@ export default function App() {
     } finally {
       setLoadingMovieId(null);
     }
+  }, []);
+
+  const handleSelectIptvItem = useCallback(
+    async (item: IptvItem) => {
+      setNoticeMessage(null);
+      if (item.mediaType === 'series') {
+        setIptvLoadingSeries(true);
+        try {
+          const res = await fetch(`/api/iptv/series/${encodeURIComponent(item.id)}`, {
+            headers: iptvHeaders,
+          });
+          const data = (await res.json()) as IptvSeriesDetails & { error?: string };
+          if (!res.ok) {
+            throw new Error(data.error || 'تعذر تحميل حلقات المسلسل');
+          }
+          setIptvSelectedSeries(data);
+        } catch (err) {
+          setNoticeMessage(err instanceof Error ? err.message : 'تعذر تحميل تفاصيل المسلسل.');
+        } finally {
+          setIptvLoadingSeries(false);
+        }
+        return;
+      }
+
+      if (!item.streamUrl) return;
+      setActiveChannel(null);
+      setActiveMovie(null);
+      setActiveIptv({
+        id: item.id,
+        mediaType: item.mediaType,
+        title: item.title,
+        subtitle: item.categoryName,
+        poster: item.poster,
+        streamUrl: item.streamUrl,
+        extension: item.extension,
+        isLive: item.mediaType === 'live',
+      });
+      playerTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    },
+    [iptvHeaders],
+  );
+
+  const handleSelectIptvEpisode = useCallback((series: IptvSeriesDetails, ep: IptvEpisode) => {
+    setActiveChannel(null);
+    setActiveMovie(null);
+    setActiveIptv({
+      id: ep.id,
+      mediaType: 'series',
+      title: `${series.title} — ح${ep.episodeNum}`,
+      subtitle: `${ep.title} · الموسم ${ep.seasonNum}`,
+      poster: ep.poster || series.poster,
+      streamUrl: ep.streamUrl,
+      extension: ep.extension,
+      isLive: false,
+    });
+    playerTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, []);
 
   const handlePlayChannelById = useCallback(async (channelId: string) => {
@@ -402,6 +677,7 @@ export default function App() {
         throw new Error(data.error || 'تعذر تشغيل هذه القناة حالياً');
       }
       setActiveMovie(null);
+      setActiveIptv(null);
       setActiveChannel(data);
       setRecentIds((prev) => [data.id, ...prev.filter((id) => id !== data.id)].slice(0, 40));
       playerTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -459,13 +735,26 @@ export default function App() {
           setActiveChannel((prev) => (prev?.id === updated.id ? updated : prev));
         }
       } catch {
-        // Ignore transient network errors while reporting broken stream
+        // Ignore transient network errors
       }
     },
     [fetchMeta],
   );
 
   const handleRandomChannel = useCallback(async () => {
+    if (activeTab === 'iptv') {
+      const playable = iptvItemsData.items.filter((it) => it.mediaType !== 'series' && it.streamUrl);
+      if (playable.length > 0) {
+        const pick = playable[Math.floor(Math.random() * playable.length)];
+        handleSelectIptvItem(pick);
+        return;
+      }
+      if (!iptvStatus.connected) {
+        setIsIptvAccountModalOpen(false);
+        return;
+      }
+    }
+
     if (activeTab === 'movies' && moviesData.items.length > 0) {
       const pick = moviesData.items[Math.floor(Math.random() * moviesData.items.length)];
       handleSelectMovie(pick);
@@ -486,6 +775,9 @@ export default function App() {
     }
   }, [
     activeTab,
+    iptvItemsData.items,
+    iptvStatus.connected,
+    handleSelectIptvItem,
     moviesData.items,
     handleSelectMovie,
     selectedCountry,
@@ -496,6 +788,18 @@ export default function App() {
 
   const handleNextOrPrev = useCallback(
     (direction: 1 | -1) => {
+      if (activeIptv) {
+        const playable = iptvItemsData.items.filter((it) => it.mediaType !== 'series' && it.streamUrl);
+        if (playable.length > 0) {
+          const idx = playable.findIndex(
+            (it) => it.id === activeIptv.id && it.mediaType === activeIptv.mediaType,
+          );
+          const nextIdx = idx === -1 ? 0 : (idx + direction + playable.length) % playable.length;
+          handleSelectIptvItem(playable[nextIdx]);
+          return;
+        }
+      }
+
       const list = channelsData.items;
       if (list.length === 0) return;
       if (!activeChannel) {
@@ -510,7 +814,7 @@ export default function App() {
       const nextIdx = (idx + direction + list.length) % list.length;
       handleSelectChannel(list[nextIdx]);
     },
-    [channelsData.items, activeChannel, handleSelectChannel],
+    [activeIptv, iptvItemsData.items, handleSelectIptvItem, channelsData.items, activeChannel, handleSelectChannel],
   );
 
   const handleNavTab = (tab: NavTab) => {
@@ -518,22 +822,16 @@ export default function App() {
     setShowRecentOnly(false);
     setPage(1);
     setNoticeMessage(null);
-    if (tab === 'arab') {
-      setSelectedCountry('ARAB');
-    } else if (tab === 'all') {
-      setSelectedCountry('ALL');
+    if (tab !== 'iptv') {
+      setIptvSelectedSeries(null);
     }
   };
 
   const handleSelectCountry = (code: string) => {
     setSelectedCountry(code);
     setShowRecentOnly(false);
+    setActiveTab('all');
     setPage(1);
-    if (code === 'ARAB') {
-      setActiveTab('arab');
-    } else {
-      setActiveTab('all');
-    }
   };
 
   const handleRatingFilterChange = (next: RatingFilter) => {
@@ -559,6 +857,18 @@ export default function App() {
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
 
   const activeSectionTitle = useMemo(() => {
+    if (activeTab === 'iptv') {
+      if (!iptvStatus.connected) return 'خدمة IPTV الخاصة بك';
+      if (iptvSelectedCategory === 'all') {
+        return iptvMediaType === 'live'
+          ? 'قنوات IPTV المباشرة'
+          : iptvMediaType === 'vod'
+            ? 'أفلام IPTV عند الطلب'
+            : 'مسلسلات IPTV';
+      }
+      const foundCat = iptvCategories.find((c) => c.id === iptvSelectedCategory);
+      return foundCat ? foundCat.name : 'محتوى IPTV';
+    }
     if (activeTab === 'matches') {
       if (selectedLeague === 'all') return 'مواعيد المباريات بتوقيت مكة المكرمة';
       const foundLeague = matchesData?.leagues.find((l) => l.id === selectedLeague);
@@ -574,7 +884,19 @@ export default function App() {
     if (selectedCountry === 'ARAB') return 'الدول العربية';
     const found = meta?.countries.find((c) => c.code === selectedCountry);
     return found ? `${found.flag} ${found.nameAr}` : selectedCountry;
-  }, [activeTab, selectedLeague, matchesData?.leagues, selectedMovieGenre, showRecentOnly, selectedCountry, meta?.countries]);
+  }, [
+    activeTab,
+    iptvStatus.connected,
+    iptvSelectedCategory,
+    iptvMediaType,
+    iptvCategories,
+    selectedLeague,
+    matchesData?.leagues,
+    selectedMovieGenre,
+    showRecentOnly,
+    selectedCountry,
+    meta?.countries,
+  ]);
 
   const totalMatchesAcrossLeagues = useMemo(() => {
     if (!matchesData?.leagues) return 0;
@@ -582,77 +904,89 @@ export default function App() {
   }, [matchesData?.leagues]);
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#090B0F] text-slate-100">
-      {/* Top Bar: Strict 3-Zone Contract */}
-      <header className="sticky top-0 z-40 h-[61px] bg-[#090B0F]/95 backdrop-blur-md border-b border-white/[0.08] px-4 sm:px-6 flex items-center justify-between gap-8">
+    <div className="min-h-screen flex flex-col bg-[#07090D] text-slate-100">
+      {/* Top Bar: Strict 3-Zone Contract (64px) */}
+      <header className="sticky top-0 z-40 h-[64px] bg-[#07090D]/95 backdrop-blur-md border-b border-white/[0.07] px-4 sm:px-6 flex items-center justify-between gap-8">
         {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
           onClick={resetFilters}
-          className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
         >
-          تلفاز العالم
+          <span className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-400/35 flex items-center justify-center text-amber-400">
+            <Tv className="w-4 h-4" />
+          </span>
+          <span>تلفاز العالم</span>
         </button>
 
-        {/* Zone 2: 4 Single-line Navigation Links */}
+        {/* Zone 2: 5 Single-Line Navigation Links with Icons */}
         <nav
           aria-label="التنقل الرئيسي"
-          className="hidden md:flex items-center gap-6 text-sm font-medium"
+          className="hidden md:flex items-center gap-5 lg:gap-6 text-sm font-medium"
         >
           <button
             type="button"
             onClick={() => handleNavTab('all')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'all' && !showRecentOnly
                 ? 'text-white border-amber-500'
                 : 'text-slate-400 border-transparent hover:text-white'
             }`}
           >
-            جميع القنوات
+            <Globe2 className="w-4 h-4 text-amber-400/90" />
+            <span>القنوات</span>
           </button>
+
           <button
             type="button"
-            onClick={() => handleNavTab('arab')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === 'arab' && !showRecentOnly
-                ? 'text-white border-amber-500'
-                : 'text-slate-400 border-transparent hover:text-white'
+            onClick={() => handleNavTab('iptv')}
+            className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'iptv'
+                ? 'text-indigo-200 border-indigo-400 font-semibold'
+                : 'text-slate-400 border-transparent hover:text-indigo-200'
             }`}
           >
-            الدول العربية
+            <MonitorPlay className="w-4 h-4 text-indigo-400" />
+            <span>IPTV</span>
           </button>
+
           <button
             type="button"
             onClick={() => handleNavTab('movies')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'movies'
-                ? 'text-sky-300 border-sky-400'
+                ? 'text-sky-200 border-sky-400'
                 : 'text-slate-400 border-transparent hover:text-white'
             }`}
           >
-            أفلام يوتيوب
+            <Film className="w-4 h-4 text-sky-400/90" />
+            <span>أفلام يوتيوب</span>
           </button>
+
           <button
             type="button"
             onClick={() => handleNavTab('matches')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'matches'
-                ? 'text-emerald-300 border-emerald-400'
+                ? 'text-emerald-200 border-emerald-400'
                 : 'text-slate-400 border-transparent hover:text-white'
             }`}
           >
-            مواعيد المباريات
+            <Trophy className="w-4 h-4 text-emerald-400/90" />
+            <span>المباريات</span>
           </button>
+
           <button
             type="button"
             onClick={() => handleNavTab('favorites')}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-2 py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'favorites' && !showRecentOnly
                 ? 'text-white border-amber-500'
                 : 'text-slate-400 border-transparent hover:text-white'
             }`}
           >
-            المفضلة
+            <Heart className="w-4 h-4 text-rose-400/90" />
+            <span>المفضلة</span>
           </button>
         </nav>
 
@@ -668,6 +1002,26 @@ export default function App() {
               <RefreshCw className={`w-3.5 h-3.5 ${matchesRefreshing ? 'animate-spin' : ''}`} />
               <span>تحديث مباشر</span>
             </button>
+          ) : activeTab === 'iptv' ? (
+            iptvStatus.connected ? (
+              <button
+                type="button"
+                onClick={() => setIsIptvAccountModalOpen(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                <span>حساب IPTV</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleRandomChannel}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <MonitorPlay className="w-3.5 h-3.5" />
+                <span>تجربة البث المجاني</span>
+              </button>
+            )
           ) : (
             <button
               type="button"
@@ -684,7 +1038,31 @@ export default function App() {
       {/* Main Workspace */}
       <div className="flex-1 flex min-w-0">
         {/* Contextual Sidebar */}
-        {activeTab === 'matches' ? (
+        {activeTab === 'iptv' ? (
+          <IptvSidebar
+            status={iptvStatus}
+            mediaType={iptvMediaType}
+            categories={iptvCategories}
+            totalItems={iptvTotalItems}
+            selectedCategory={iptvSelectedCategory}
+            loadingCategories={iptvCategoriesLoading}
+            onChangeMediaType={(nextType) => {
+              setIptvMediaType(nextType);
+              setIptvSelectedCategory('all');
+              setIptvSelectedSeries(null);
+              setPage(1);
+            }}
+            onSelectCategory={(catId) => {
+              setIptvSelectedCategory(catId);
+              setIptvSelectedSeries(null);
+              setPage(1);
+            }}
+            onRefreshCategories={() => fetchIptvCategories(true)}
+            onOpenAccountModal={() => setIsIptvAccountModalOpen(true)}
+            isOpenMobile={isMobileSidebarOpen}
+            onCloseMobile={() => setIsMobileSidebarOpen(false)}
+          />
+        ) : activeTab === 'matches' ? (
           <LeagueSidebar
             leagues={matchesData?.leagues || []}
             selectedLeague={selectedLeague}
@@ -718,12 +1096,13 @@ export default function App() {
 
         {/* Main Broadcast Viewport */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 space-y-6 max-w-[1440px] mx-auto w-full">
-          {/* Live TV / Movie Player Stage (hidden on Matches tab unless actively playing media) */}
-          {(activeTab !== 'matches' || activeChannel || activeMovie) && (
+          {/* Broadcast Player Stage */}
+          {(activeTab !== 'matches' || activeChannel || activeMovie || activeIptv) && (
             <div ref={playerTopRef}>
               <TvPlayerStage
                 channel={activeChannel}
                 activeMovie={activeMovie}
+                activeIptv={activeIptv}
                 isFavorite={activeChannel ? favoriteSet.has(activeChannel.id) : false}
                 onToggleFavorite={handleToggleFavorite}
                 onNextChannel={() => handleNextOrPrev(1)}
@@ -738,26 +1117,29 @@ export default function App() {
           <div className="flex md:hidden items-center gap-1.5 overflow-x-auto pb-1">
             {(
               [
-                ['all', 'جميع القنوات'],
-                ['arab', 'الدول العربية'],
-                ['movies', 'أفلام يوتيوب'],
-                ['matches', 'مواعيد المباريات'],
-                ['favorites', 'المفضلة'],
+                ['all', 'القنوات', Globe2],
+                ['iptv', 'IPTV', MonitorPlay],
+                ['movies', 'أفلام يوتيوب', Film],
+                ['matches', 'المباريات', Trophy],
+                ['favorites', 'المفضلة', Heart],
               ] as const
-            ).map(([tabId, label]) => (
+            ).map(([tabId, label, Icon]) => (
               <button
                 key={tabId}
                 type="button"
                 onClick={() => handleNavTab(tabId)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                   activeTab === tabId && !showRecentOnly
                     ? tabId === 'matches'
                       ? 'bg-emerald-500 text-slate-950 font-semibold'
-                      : 'bg-amber-500 text-slate-950 font-semibold'
-                    : 'bg-[#11151C] text-slate-300 border border-white/[0.08]'
+                      : tabId === 'iptv'
+                        ? 'bg-indigo-500 text-white font-semibold'
+                        : 'bg-amber-500 text-slate-950 font-semibold'
+                    : 'bg-[#0F141D] text-slate-300 border border-white/[0.08]'
                 }`}
               >
-                {label}
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
               </button>
             ))}
           </div>
@@ -784,9 +1166,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setIsMobileSidebarOpen(true)}
-                  className="lg:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#151A24] border border-white/[0.1] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
+                  className="lg:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#131823] border border-white/[0.1] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {activeTab === 'matches' ? (
+                  {activeTab === 'iptv' ? (
+                    <MonitorPlay className="w-3.5 h-3.5 text-indigo-400" />
+                  ) : activeTab === 'matches' ? (
                     <Trophy className="w-3.5 h-3.5 text-emerald-400" />
                   ) : activeTab === 'movies' ? (
                     <Film className="w-3.5 h-3.5 text-sky-400" />
@@ -794,41 +1178,49 @@ export default function App() {
                     <Globe2 className="w-3.5 h-3.5 text-amber-400" />
                   )}
                   <span>
-                    {activeTab === 'matches'
-                      ? 'اختر البطولة'
-                      : activeTab === 'movies'
-                        ? 'أقسام أفلام يوتيوب'
-                        : 'اختر الدولة'}
+                    {activeTab === 'iptv'
+                      ? 'تصنيفات IPTV'
+                      : activeTab === 'matches'
+                        ? 'اختر البطولة'
+                        : activeTab === 'movies'
+                          ? 'أقسام أفلام يوتيوب'
+                          : 'اختر الدولة'}
                   </span>
                 </button>
 
                 <div>
-                  <h2 className="font-display text-lg sm:text-xl font-semibold text-white">
+                  <h2 dir="auto" className="font-display text-lg sm:text-xl font-semibold text-white">
                     {activeSectionTitle}
                   </h2>
                   <p className="text-xs text-slate-400 tabular-nums mt-0.5">
-                    {activeTab === 'matches'
-                      ? matchesLoading
-                        ? 'جاري تحميل جدول المباريات المباشر...'
-                        : `${(matchesData?.total ?? 0).toLocaleString('en-US')} مباراة · تحديث تلقائي كل 30 ثانية`
-                      : activeTab === 'movies'
-                        ? moviesLoading
-                          ? 'جاري تحميل أفلام يوتيوب...'
-                          : `${moviesData.total.toLocaleString('en-US')} فيلم يوتيوب متاح`
-                        : channelsLoading
-                          ? 'جاري تحميل القنوات...'
-                          : `${channelsData.total.toLocaleString('en-US')} قناة متاحة`}
-                    {activeTab !== 'movies' && activeTab !== 'matches' && meta && !channelsLoading
+                    {activeTab === 'iptv'
+                      ? !iptvStatus.connected
+                        ? 'اربط اشتراك Xtream IPTV الخاص بك للتصفح والمشاهدة المباشرة'
+                        : iptvItemsLoading
+                          ? 'جاري تحميل تصنيفات ومحتوى IPTV...'
+                          : `${iptvItemsData.total.toLocaleString('en-US')} عنصر متاح · ${iptvCategories.length.toLocaleString('en-US')} تصنيف من المصدر`
+                      : activeTab === 'matches'
+                        ? matchesLoading
+                          ? 'جاري تحميل جدول المباريات المباشر...'
+                          : `${(matchesData?.total ?? 0).toLocaleString('en-US')} مباراة · تحديث تلقائي كل 30 ثانية`
+                        : activeTab === 'movies'
+                          ? moviesLoading
+                            ? 'جاري تحميل أفلام يوتيوب...'
+                            : `${moviesData.total.toLocaleString('en-US')} فيلم يوتيوب متاح`
+                          : channelsLoading
+                            ? 'جاري تحميل القنوات...'
+                            : `${channelsData.total.toLocaleString('en-US')} قناة متاحة`}
+                    {activeTab !== 'movies' && activeTab !== 'matches' && activeTab !== 'iptv' && meta && !channelsLoading
                       ? ` · من إجمالي ${meta.countries.length.toLocaleString('en-US')} دولة`
                       : ''}
                   </p>
                 </div>
               </div>
 
-              {/* Search + Action Filters */}
+              {/* Search + Contextual Action Filters */}
               <div className="flex flex-wrap items-center gap-2">
                 {activeTab === 'matches' && (
-                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0E1815] border border-emerald-500/30 text-xs text-emerald-300 whitespace-nowrap shrink-0">
+                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0D1A16] border border-emerald-500/30 text-xs text-emerald-300 whitespace-nowrap shrink-0">
                     <Clock className="w-3.5 h-3.5 text-emerald-400" />
                     <span>توقيت مكة الآن:</span>
                     <span className="font-mono tabular-nums font-semibold text-white">
@@ -837,25 +1229,45 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="relative flex-1 sm:flex-initial sm:w-60">
-                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={searchInput}
-                    onChange={(e) => setSearchInput(e.target.value)}
-                    placeholder={
-                      activeTab === 'matches'
-                        ? 'ابحث بالفريق أو القناة الناقلة...'
-                        : activeTab === 'movies'
-                          ? 'ابحث عن فيلم على يوتيوب...'
-                          : 'ابحث باسم القناة أو الدولة...'
-                    }
-                    className="w-full bg-[#11151C] border border-white/[0.09] rounded-lg pr-9 pl-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60"
-                  />
-                </div>
+                {(activeTab !== 'iptv' || iptvStatus.connected) && (
+                  <div className="relative flex-1 sm:flex-initial sm:w-60">
+                    <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={searchInput}
+                      onChange={(e) => setSearchInput(e.target.value)}
+                      placeholder={
+                        activeTab === 'iptv'
+                          ? 'ابحث في قنوات أو أفلام IPTV...'
+                          : activeTab === 'matches'
+                            ? 'ابحث بالفريق أو القناة الناقلة...'
+                            : activeTab === 'movies'
+                              ? 'ابحث عن فيلم على يوتيوب...'
+                              : 'ابحث باسم القناة أو الدولة...'
+                      }
+                      className="w-full bg-[#0F141D] border border-white/[0.09] rounded-lg pr-9 pl-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60"
+                    />
+                  </div>
+                )}
 
-                {activeTab !== 'movies' && activeTab !== 'matches' && (
+                {activeTab !== 'movies' && activeTab !== 'matches' && activeTab !== 'iptv' && (
                   <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedCountry((prev) => (prev === 'ARAB' ? 'ALL' : 'ARAB'));
+                        setShowRecentOnly(false);
+                        setPage(1);
+                      }}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        selectedCountry === 'ARAB'
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                          : 'bg-[#0F141D] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                      }`}
+                    >
+                      الدول العربية
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => {
@@ -865,7 +1277,7 @@ export default function App() {
                       className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         showRecentOnly
                           ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                          : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                          : 'bg-[#0F141D] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
                       }`}
                     >
                       السجل
@@ -880,7 +1292,7 @@ export default function App() {
                       className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         hdOnly
                           ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                          : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                          : 'bg-[#0F141D] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
                       }`}
                     >
                       جودة HD
@@ -895,13 +1307,13 @@ export default function App() {
                       className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         httpsOnly
                           ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                          : 'bg-[#11151C] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
+                          : 'bg-[#0F141D] text-slate-300 border-white/[0.08] hover:border-white/[0.2]'
                       }`}
                     >
                       بث مباشر سريع
                     </button>
 
-                    <div className="flex items-center p-1 bg-[#11151C] border border-white/[0.08] rounded-lg">
+                    <div className="flex items-center p-1 bg-[#0F141D] border border-white/[0.08] rounded-lg">
                       <button
                         type="button"
                         onClick={() => setViewMode('grid')}
@@ -932,9 +1344,9 @@ export default function App() {
               </div>
             </div>
 
-            {/* Content Classification Bar + Color Key */}
-            {activeTab !== 'movies' && activeTab !== 'matches' && (
-              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0E1218] border border-white/[0.07]">
+            {/* Content Classification Bar */}
+            {activeTab !== 'movies' && activeTab !== 'matches' && activeTab !== 'iptv' && (
+              <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0B0E14] border border-white/[0.07]">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-xs text-slate-400 ml-1 whitespace-nowrap">تصنيف المحتوى:</span>
                   <button
@@ -982,8 +1394,7 @@ export default function App() {
             {/* Matches Date / Status / League Filter Bars */}
             {activeTab === 'matches' ? (
               <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0E1218] border border-white/[0.07]">
-                  {/* Date Presets */}
+                <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 px-3.5 rounded-xl bg-[#0B0E14] border border-white/[0.07]">
                   <div className="flex items-center gap-1.5 overflow-x-auto">
                     {(
                       [
@@ -1001,7 +1412,7 @@ export default function App() {
                         className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           matchDatePreset === presetId
                             ? 'bg-emerald-500 text-slate-950 font-semibold'
-                            : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                            : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
                         }`}
                       >
                         {label}
@@ -1009,7 +1420,6 @@ export default function App() {
                     ))}
                   </div>
 
-                  {/* Status Filter */}
                   <div className="flex items-center gap-1.5 overflow-x-auto">
                     {(
                       [
@@ -1035,7 +1445,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Quick League Filter Tabs */}
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
                   <button
                     type="button"
@@ -1043,7 +1452,7 @@ export default function App() {
                     className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       selectedLeague === 'all'
                         ? 'bg-emerald-500 text-slate-950 font-semibold'
-                        : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                        : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
                     }`}
                   >
                     <span>جميع البطولات</span>
@@ -1062,7 +1471,7 @@ export default function App() {
                         className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           active
                             ? 'bg-emerald-500 text-slate-950 font-semibold'
-                            : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
+                            : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-emerald-400/45'
                         }`}
                       >
                         <span>{lg.nameAr}</span>
@@ -1089,7 +1498,7 @@ export default function App() {
                       className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         active
                           ? 'bg-sky-500 text-slate-950 font-semibold'
-                          : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-sky-400/40'
+                          : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-sky-400/40'
                       }`}
                     >
                       {genre.label}
@@ -1097,7 +1506,7 @@ export default function App() {
                   );
                 })}
               </div>
-            ) : (
+            ) : activeTab !== 'iptv' ? (
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1.5">
                 <button
                   type="button"
@@ -1108,7 +1517,7 @@ export default function App() {
                   className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     selectedCategory === 'all'
                       ? 'bg-amber-500 text-slate-950 font-semibold'
-                      : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
+                      : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
                   }`}
                 >
                   جميع التصنيفات
@@ -1117,7 +1526,10 @@ export default function App() {
                 {meta?.categories.map((cat) => {
                   const active = selectedCategory === cat.id;
                   const isGeoCat = cat.id === 'geo_restricted';
-                  const isBeinCat = cat.id === 'bein_sports';
+                  const isSportsPriorityCat =
+                    cat.id === 'sport' ||
+                    cat.id === 'bein_sports' ||
+                    cat.id === 'premier_league_free';
                   return (
                     <button
                       key={cat.id}
@@ -1128,16 +1540,16 @@ export default function App() {
                       }}
                       className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                         active
-                          ? isBeinCat
+                          ? isSportsPriorityCat
                             ? 'bg-emerald-500 text-slate-950 font-semibold'
                             : isGeoCat
                               ? 'bg-violet-500 text-white font-semibold'
                               : 'bg-amber-500 text-slate-950 font-semibold'
-                          : isBeinCat
+                          : isSportsPriorityCat
                             ? 'bg-[#0D1E19] text-emerald-300 border border-emerald-500/40 hover:border-emerald-400/70'
                             : isGeoCat
                               ? 'bg-[#141122] text-violet-300 border border-violet-500/35 hover:border-violet-400/60'
-                              : 'bg-[#11151C] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
+                              : 'bg-[#0F141D] text-slate-300 border border-white/[0.08] hover:border-white/[0.2]'
                       }`}
                     >
                       <span>{cat.nameAr}</span>
@@ -1147,7 +1559,7 @@ export default function App() {
                             ? isGeoCat
                               ? 'text-violet-100'
                               : 'text-slate-900/80'
-                            : isBeinCat
+                            : isSportsPriorityCat
                               ? 'text-emerald-300/80'
                               : isGeoCat
                                 ? 'text-violet-300/75'
@@ -1160,10 +1572,10 @@ export default function App() {
                   );
                 })}
               </div>
-            )}
+            ) : null}
           </section>
 
-          {/* Error Banners */}
+          {/* Error Banners for Public Tabs */}
           {activeTab === 'matches' && matchesError && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -1202,7 +1614,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab !== 'movies' && activeTab !== 'matches' && (metaError || channelsError) && (
+          {activeTab !== 'movies' && activeTab !== 'matches' && activeTab !== 'iptv' && (metaError || channelsError) && (
             <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h3 className="font-display text-sm font-semibold text-rose-200">
@@ -1226,14 +1638,43 @@ export default function App() {
             </div>
           )}
 
-          {/* Content Grid / List */}
-          {activeTab === 'matches' ? (
+          {/* Active Workspace Content */}
+          {activeTab === 'iptv' ? (
+            <IptvWorkspace
+              status={iptvStatus}
+              statusLoading={iptvStatusLoading}
+              mediaType={iptvMediaType}
+              categories={iptvCategories}
+              selectedCategory={iptvSelectedCategory}
+              itemsData={iptvItemsData}
+              itemsLoading={iptvItemsLoading}
+              itemsError={iptvItemsError}
+              page={page}
+              activePlayback={activeIptv}
+              selectedSeries={iptvSelectedSeries}
+              loadingSeries={iptvLoadingSeries}
+              isAccountModalOpen={isIptvAccountModalOpen}
+              onCloseAccountModal={() => setIsIptvAccountModalOpen(false)}
+              onConnect={handleConnectIptv}
+              onDisconnect={handleDisconnectIptv}
+              onSelectCategory={(catId) => {
+                setIptvSelectedCategory(catId);
+                setIptvSelectedSeries(null);
+                setPage(1);
+              }}
+              onSelectItem={handleSelectIptvItem}
+              onCloseSeries={() => setIptvSelectedSeries(null)}
+              onSelectEpisode={handleSelectIptvEpisode}
+              onPageChange={(nextPage) => setPage(nextPage)}
+              onRetryItems={fetchIptvItems}
+            />
+          ) : activeTab === 'matches' ? (
             matchesLoading ? (
               <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
                 {Array.from({ length: 6 }).map((_, idx) => (
                   <div
                     key={idx}
-                    className="h-[146px] rounded-xl bg-[#11151C] border border-white/[0.06] animate-pulse p-4 flex flex-col justify-between"
+                    className="h-[146px] rounded-xl bg-[#0F141D] border border-white/[0.06] animate-pulse p-4 flex flex-col justify-between"
                   >
                     <div className="h-3 w-1/3 rounded bg-white/[0.06]" />
                     <div className="h-8 w-full rounded bg-white/[0.05]" />
@@ -1242,7 +1683,7 @@ export default function App() {
                 ))}
               </div>
             ) : !matchesData || matchesData.items.length === 0 ? (
-              <div className="bg-[#11151C] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
+              <div className="bg-[#0F141D] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
                 <div className="w-12 h-12 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto mb-3 text-emerald-400">
                   <Trophy className="w-5 h-5" />
                 </div>
@@ -1286,7 +1727,7 @@ export default function App() {
                     match={match}
                     showDateLabel={matchDatePreset === 'week'}
                     onPlayChannel={handlePlayChannelById}
-                    isLoadingChannel={loadingChannelId === match.matchedChannel?.id}
+                    loadingChannelId={loadingChannelId}
                   />
                 ))}
               </div>
@@ -1308,7 +1749,7 @@ export default function App() {
                 ))}
               </div>
             ) : moviesData.items.length === 0 ? (
-              <div className="bg-[#11151C] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
+              <div className="bg-[#0F141D] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
                 <div className="w-12 h-12 rounded-full bg-sky-500/10 border border-sky-500/30 flex items-center justify-center mx-auto mb-3 text-sky-400">
                   <Film className="w-5 h-5" />
                 </div>
@@ -1355,7 +1796,7 @@ export default function App() {
                         setPage((p) => Math.max(1, p - 1));
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#11151C] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F141D] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
                     >
                       <ChevronRight className="w-4 h-4" />
                       <span>الصفحة السابقة</span>
@@ -1372,7 +1813,7 @@ export default function App() {
                         setPage((p) => Math.min(moviesData.totalPages, p + 1));
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#11151C] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F141D] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
                     >
                       <span>الصفحة التالية</span>
                       <ChevronLeft className="w-4 h-4" />
@@ -1386,7 +1827,7 @@ export default function App() {
               {Array.from({ length: 12 }).map((_, idx) => (
                 <div
                   key={idx}
-                  className="h-[136px] rounded-xl bg-[#11151C] border border-white/[0.06] animate-pulse p-3.5 flex flex-col justify-between"
+                  className="h-[136px] rounded-xl bg-[#0F141D] border border-white/[0.06] animate-pulse p-3.5 flex flex-col justify-between"
                 >
                   <div className="h-12 w-16 rounded-lg bg-white/[0.05]" />
                   <div className="space-y-2">
@@ -1397,7 +1838,7 @@ export default function App() {
               ))}
             </div>
           ) : channelsData.items.length === 0 ? (
-            <div className="bg-[#11151C] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
+            <div className="bg-[#0F141D] border border-white/[0.08] rounded-xl py-16 px-6 text-center">
               <div className="w-12 h-12 rounded-full bg-white/[0.04] border border-white/[0.08] flex items-center justify-center mx-auto mb-3 text-slate-400">
                 <Tv className="w-5 h-5" />
               </div>
@@ -1446,7 +1887,6 @@ export default function App() {
                 ))}
               </div>
 
-              {/* Pagination */}
               {channelsData.totalPages > 1 && (
                 <div className="flex items-center justify-between gap-4 pt-4 border-t border-white/[0.08]">
                   <button
@@ -1456,7 +1896,7 @@ export default function App() {
                       setPage((p) => Math.max(1, p - 1));
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#11151C] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F141D] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
                     <span>الصفحة السابقة</span>
@@ -1473,7 +1913,7 @@ export default function App() {
                       setPage((p) => Math.min(channelsData.totalPages, p + 1));
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#11151C] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F141D] border border-white/[0.08] text-xs font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed hover:border-white/[0.2] cursor-pointer"
                   >
                     <span>الصفحة التالية</span>
                     <ChevronLeft className="w-4 h-4" />
@@ -1485,7 +1925,7 @@ export default function App() {
 
           {/* Quiet Footer */}
           <footer className="pt-6 pb-4 border-t border-white/[0.06] flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <p>تلفاز العالم — القنوات التلفزيونية المجانية وأفلام يوتيوب حول العالم</p>
+            <p>تلفاز العالم — القنوات التلفزيونية المباشرة، IPTV، أفلام يوتيوب والمباريات</p>
             {meta && (
               <p className="font-mono tabular-nums">
                 {meta.totalChannels.toLocaleString('en-US')} قناة · {meta.totalStreams.toLocaleString('en-US')} مصدر بث

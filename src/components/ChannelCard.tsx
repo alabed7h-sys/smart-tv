@@ -41,7 +41,7 @@ export function ChannelCard({
       ? 'bg-[#141122] border-violet-500/35 hover:border-violet-400/65 hover:bg-[#19152B]'
       : isMoviesClips
         ? 'bg-[#0E1821] border-sky-500/35 hover:border-sky-400/65 hover:bg-[#12202C]'
-        : 'bg-[#11151C] border-white/[0.07] hover:border-white/[0.2] hover:bg-[#151A23]';
+        : 'bg-[#0F141D] border-white/[0.07] hover:border-white/[0.18] hover:bg-[#141A25]';
 
   const titleHoverClass = isGeoRestricted
     ? 'group-hover:text-violet-300'

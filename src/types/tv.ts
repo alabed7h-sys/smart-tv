@@ -5,6 +5,7 @@ export interface StreamSource {
   title: string | null;
   isHttps: boolean;
   labels: string[];
+  referer?: string | null;
 }
 
 export type ContentRating = 'general' | 'movies_clips';
@@ -117,6 +118,7 @@ export interface FootballMatch {
   meccaTime12Ar: string;
   channel: string | null;
   matchedChannel?: MatchedBroadcastChannel | null;
+  freeChannels?: MatchedBroadcastChannel[];
   home: MatchTeam;
   away: MatchTeam;
 }
@@ -138,3 +140,100 @@ export interface MatchesResponse {
   total: number;
   updatedAt: string;
 }
+
+export type IptvMediaType = 'live' | 'vod' | 'series';
+
+export interface IptvAccountStatus {
+  connected: boolean;
+  source: 'env' | 'session' | 'none';
+  serverUrl: string | null;
+  username: string | null;
+  status: string | null;
+  expiresAtIso: string | null;
+  expiresLabel: string | null;
+  maxConnections: number | null;
+  activeConnections: number | null;
+  liveCount: number;
+  vodCount: number;
+  seriesCount: number;
+}
+
+export interface IptvCategory {
+  id: string;
+  name: string;
+  itemCount: number;
+}
+
+export interface IptvItem {
+  id: string;
+  mediaType: IptvMediaType;
+  title: string;
+  categoryId: string;
+  categoryName: string;
+  poster: string | null;
+  streamUrl: string | null;
+  extension: string;
+  rating: string | null;
+  year: string | null;
+  plot: string | null;
+  genre: string | null;
+  epgChannelId: string | null;
+  addedAt: number | null;
+}
+
+export interface IptvCategoriesResponse {
+  mediaType: IptvMediaType;
+  categories: IptvCategory[];
+  totalItems: number;
+}
+
+export interface IptvItemsResponse {
+  mediaType: IptvMediaType;
+  items: IptvItem[];
+  total: number;
+  page: number;
+  totalPages: number;
+}
+
+export interface IptvEpisode {
+  id: string;
+  episodeNum: number;
+  seasonNum: number;
+  title: string;
+  duration: string | null;
+  poster: string | null;
+  streamUrl: string;
+  extension: string;
+}
+
+export interface IptvSeasonGroup {
+  seasonNumber: number;
+  label: string;
+  episodes: IptvEpisode[];
+}
+
+export interface IptvSeriesDetails {
+  id: string;
+  title: string;
+  poster: string | null;
+  cover: string | null;
+  plot: string | null;
+  genre: string | null;
+  cast: string | null;
+  director: string | null;
+  year: string | null;
+  rating: string | null;
+  seasons: IptvSeasonGroup[];
+}
+
+export interface ActiveIptvPlayback {
+  id: string;
+  mediaType: IptvMediaType;
+  title: string;
+  subtitle: string | null;
+  poster: string | null;
+  streamUrl: string;
+  extension: string;
+  isLive: boolean;
+}
+
